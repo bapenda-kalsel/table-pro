@@ -8,7 +8,7 @@
 //!
 //! All public functions are re-exported here so callers keep using `vault::*`.
 
-mod audit;
+pub(crate) mod audit;
 pub mod credentials;
 pub mod json_file;
 pub(crate) mod profiles;
@@ -22,30 +22,30 @@ use std::path::PathBuf;
 
 pub(crate) const SERVICE_NAME: &str = "com.tablepro.vault";
 
+fn ensure_private_dir(path: &std::path::Path) {
+    if !path.exists() && fs::create_dir_all(path).is_ok() {
+        json_file::restrict_dir_permissions(path);
+    }
+}
+
 pub fn get_config_dir() -> PathBuf {
     let mut path = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     path.push(".tablepro");
-    if !path.exists() {
-        let _ = fs::create_dir_all(&path);
-    }
+    ensure_private_dir(&path);
     path
 }
 
 pub fn get_exports_dir() -> PathBuf {
     let mut path = get_config_dir();
     path.push("exports");
-    if !path.exists() {
-        let _ = fs::create_dir_all(&path);
-    }
+    ensure_private_dir(&path);
     path
 }
 
 pub fn get_backups_dir() -> PathBuf {
     let mut path = get_config_dir();
     path.push("backups");
-    if !path.exists() {
-        let _ = fs::create_dir_all(&path);
-    }
+    ensure_private_dir(&path);
     path
 }
 

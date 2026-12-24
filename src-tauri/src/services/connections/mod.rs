@@ -15,16 +15,57 @@ use crate::errors::{AppError, AppResult};
 use crate::models::{ConnectionProfile, DatabaseDriverType};
 use crate::vault;
 use crate::vault::credentials::{CredentialStore, KeychainStore, SecretIntent};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+#[cfg(not(test))]
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Close a replaced/disconnected session in the background: wait for running
+/// operations, close the pool, then drop the SSH tunnel. That order matters:
+/// closing earlier would cut a transaction, restore or backup short.
+fn close_in_background(
+    registry: SessionRegistry,
+    conn: Arc<LiveConnection>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        conn.wait_drained().await;
+        conn.driver.close().await;
+        conn.shutdown_tunnel();
+        registry.closed(&conn.id).await;
+    })
+}
+
+/// Close a candidate pool, then its tunnel. As with a live session, a slow
+/// close continues in the background rather than dropping the tunnel first.
+async fn close_candidate_and_tunnel(
+    driver: Box<dyn crate::drivers::DatabaseDriver>,
+    tunnel: Option<SshTunnel>,
+) {
+    let close = async move { driver.close().await };
+    let mut close = Box::pin(close);
+    match tokio::time::timeout(CLOSE_TIMEOUT, close.as_mut()).await {
+        Ok(()) => drop(tunnel),
+        Err(_) => {
+            tokio::spawn(async move {
+                close.await;
+                drop(tunnel);
+            });
+        }
+    }
+}
 
 pub struct ConnectionService {
     registry: SessionRegistry,
     credentials: Arc<dyn CredentialStore>,
     profiles_file: PathBuf,
-    /// Serializes `connect` calls — two concurrent connects for the same
-    /// profile id would otherwise race `insert` and leak one pool.
-    connect_lock: tokio::sync::Mutex<()>,
+    /// One lock per profile id: serializes connects to the same profile and
+    /// keeps it from being deleted meanwhile, without holding up others.
+    connect_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ConnectionService {
@@ -33,7 +74,7 @@ impl ConnectionService {
             registry: SessionRegistry::new(),
             credentials: Arc::new(KeychainStore::new()),
             profiles_file: Self::profiles_file(),
-            connect_lock: tokio::sync::Mutex::new(()),
+            connect_locks: Default::default(),
         }
     }
 
@@ -44,8 +85,13 @@ impl ConnectionService {
             registry: SessionRegistry::new(),
             credentials,
             profiles_file,
-            connect_lock: tokio::sync::Mutex::new(()),
+            connect_locks: Default::default(),
         }
+    }
+
+    fn connect_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.connect_locks.lock().unwrap();
+        locks.entry(id.to_string()).or_default().clone()
     }
 
     fn profiles_file() -> PathBuf {
@@ -126,13 +172,24 @@ impl ConnectionService {
         Ok(())
     }
 
-    /// Delete a profile. Refuses while the connection is live so a running
-    /// session is never orphaned. Credential delete failures are reported
+    /// Delete a profile. Refuses while the connection is live, connecting or
+    /// still finishing work, so a running session is never orphaned. Credential delete failures are reported
     /// (the profile file entry is already gone — said so in the message).
     pub async fn delete_profile(&self, id: &str) -> AppResult<()> {
+        let lock = self.connect_lock(id);
+        let Ok(_connect_guard) = lock.try_lock() else {
+            return Err(AppError::busy(
+                "This connection is being opened. Wait for it to finish before deleting it.",
+            ));
+        };
         if self.registry.get(id).await.is_some() {
             return Err(AppError::busy(
                 "This connection is active. Disconnect before deleting it.",
+            ));
+        }
+        if self.registry.in_use(id).await {
+            return Err(AppError::busy(
+                "An operation on this connection is still running. Wait for it to finish before deleting it.",
             ));
         }
         let profiles_file = self.profiles_file.clone();
@@ -186,9 +243,11 @@ impl ConnectionService {
     // ---- Session lifecycle ----
 
     /// Connect a stored profile. Replaces an existing session for the same
-    /// id after draining it. Returns server ping latency in ms.
+    /// id, which closes once its running operations finish. Returns server ping latency in ms.
     pub async fn connect(&self, profile_id: &str, password: Option<String>) -> AppResult<f64> {
-        let _connect_guard = self.connect_lock.lock().await;
+        let lock = self.connect_lock(profile_id);
+        let _connect_guard = lock.lock().await;
+        let disconnect_count = self.registry.disconnect_count(profile_id).await;
         let profile = self
             .profiles()?
             .into_iter()
@@ -197,18 +256,21 @@ impl ConnectionService {
                 AppError::not_found(format!("Connection profile '{}' not found", profile_id))
             })?;
 
-        // If a session already exists, close it first so the pool isn't leaked.
-        if let Some(old) = self.registry.begin_close(profile_id).await {
-            old.wait_drained().await;
-            old.driver.close().await;
-        }
-
+        // Build and prove the replacement before touching the working old
+        // session: a wrong password, unreachable server, or bad tunnel must
+        // leave the current connection usable.
         let pw = self.resolve_password(profile_id, password).await?;
         let (effective, tunnel) = self.prepare_target(&profile, None, None).await?;
         let driver = factory::build(&effective, pw).await?;
-        let ms = driver.ping().await?;
+        let ms = match driver.ping().await {
+            Ok(ms) => ms,
+            Err(err) => {
+                close_candidate_and_tunnel(driver, tunnel).await;
+                return Err(err);
+            }
+        };
 
-        let conn = LiveConnection::new(
+        let conn = Arc::new(LiveConnection::new(
             profile_id.to_string(),
             driver,
             profile.driver.clone(),
@@ -216,19 +278,35 @@ impl ConnectionService {
             profile.environment.clone(),
             self.registry.bump_generation(),
             tunnel,
-        );
-        self.registry
-            .insert(profile_id.to_string(), Arc::new(conn))
-            .await;
+        ));
+        match self
+            .registry
+            .insert_replacing(profile_id, conn, disconnect_count)
+            .await
+        {
+            Ok(Some(old)) => {
+                close_in_background(self.registry.clone(), old);
+            }
+            Ok(None) => {}
+            Err(unused) => {
+                unused.driver.close().await;
+                unused.shutdown_tunnel();
+                return Err(AppError::stale(
+                    "The connection was closed while it was being opened.",
+                ));
+            }
+        }
         Ok(ms)
     }
 
-    /// Disconnect a session: stop new operations, drain in-flight ones,
-    /// then close the pool. Idempotent — disconnecting twice is a no-op.
+    /// Disconnect a session: stop new operations, let running ones finish,
+    /// then close the pool. Waits a bounded time; a longer operation keeps its
+    /// connection, finishes in the background and still reports its own
+    /// result. Idempotent — disconnecting twice is a no-op.
     pub async fn disconnect(&self, id: &str) -> AppResult<()> {
         if let Some(conn) = self.registry.begin_close(id).await {
-            conn.wait_drained().await;
-            conn.driver.close().await;
+            let closing = close_in_background(self.registry.clone(), conn);
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, closing).await;
         }
         Ok(())
     }
@@ -249,8 +327,7 @@ impl ConnectionService {
             .await?;
         let driver = factory::build(&effective, pw).await?;
         let result = driver.ping().await;
-        driver.close().await;
-        drop(tunnel);
+        close_candidate_and_tunnel(driver, tunnel).await;
         result
     }
 

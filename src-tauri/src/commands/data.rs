@@ -17,6 +17,7 @@ pub async fn get_table_data(
     state: State<'_, AppState>,
 ) -> AppResult<QueryResultData> {
     let guard = state.connections.acquire(&connection_id).await?;
+    security::check_filter(query.filter.as_deref(), &guard.conn.driver_type)?;
 
     let label = format!(
         "SELECT * FROM \"{}\" {} LIMIT {} OFFSET {}",
@@ -84,10 +85,13 @@ pub async fn execute_query(
 fn truncate_for_display(s: &str) -> String {
     const MAX: usize = 400;
     if s.len() <= MAX {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..MAX])
+        return s.to_string();
     }
+    let mut end = MAX;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
 #[tauri::command]
@@ -97,6 +101,7 @@ pub async fn explain_query(
     state: State<'_, AppState>,
 ) -> AppResult<ExplainResult> {
     let guard = state.connections.acquire(&connection_id).await?;
+    security::check_explain(&sql, &guard.conn.driver_type)?;
     state
         .audit
         .run(
@@ -147,4 +152,15 @@ pub async fn commit_staged_changes(
             |r| Some(r.affected_rows),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_for_display;
+
+    #[test]
+    fn approval_summary_does_not_split_a_character() {
+        let sql = format!("{}é tail", "x".repeat(399));
+        assert_eq!(truncate_for_display(&sql), format!("{}…", "x".repeat(399)));
+    }
 }

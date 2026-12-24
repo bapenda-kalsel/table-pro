@@ -601,8 +601,7 @@ async fn restore_sql_reads_gzip_dump() {
     let path = dir.path().join("restore.sql.gz");
     {
         use std::io::Write;
-        let mut enc =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(b"CREATE TABLE gz (v TEXT); INSERT INTO gz VALUES ('ok');")
             .unwrap();
         std::fs::write(&path, enc.finish().unwrap()).unwrap();
@@ -612,7 +611,10 @@ async fn restore_sql_reads_gzip_dump() {
     assert!(report.compressed);
     assert_eq!(report.statements_ok, 2);
     assert_eq!(report.statements_failed, 0);
-    let data = d.get_table_data("gz", 10, 0, None, None, None).await.unwrap();
+    let data = d
+        .get_table_data("gz", 10, 0, None, None, None)
+        .await
+        .unwrap();
     assert_eq!(data.rows.len(), 1);
 }
 
@@ -625,8 +627,7 @@ async fn restore_sql_skips_use_statements() {
     let path = dir.path().join("dump.sql");
     std::fs::write(&path, "USE other_db; CREATE TABLE kept (v TEXT);").unwrap();
 
-    let mut reader =
-        sqldump::StatementReader::open(&path, sqldump::DumpDialect::Mysql).unwrap();
+    let mut reader = sqldump::StatementReader::open(&path, sqldump::DumpDialect::Mysql).unwrap();
     let mut conn = d.pool.acquire().await.unwrap();
     let mut report = crate::models::RestoreReport::new("dump.sql", false);
     sqldump::execute_dump(
@@ -638,12 +639,591 @@ async fn restore_sql_skips_use_statements() {
             ..Default::default()
         },
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
 
     assert_eq!(report.statements_total, 2);
     assert_eq!(report.statements_skipped, 1);
     assert_eq!(report.statements_ok, 1);
     let tables = d.list_tables().await.unwrap();
     assert!(tables.iter().any(|t| t.name == "kept"));
+}
+
+#[tokio::test]
+async fn restore_sql_rolls_back_and_restores_pragmas_after_read_error() {
+    let d = seeded().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restore.sql");
+    std::fs::write(
+        &path,
+        b"BEGIN; INSERT INTO users (name) VALUES ('uncommitted'); SELECT '\xff';",
+    )
+    .unwrap();
+
+    let error = d
+        .restore_sql(path.to_str().unwrap(), None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("UTF-8"));
+    let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    let sync: i64 = sqlx::query_scalar("PRAGMA synchronous")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!((fk, sync), (1, 2));
+    assert!(sqlx::query("INSERT INTO projects (user_id) VALUES (999)")
+        .execute(&d.pool)
+        .await
+        .is_err());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+}
+
+#[tokio::test]
+async fn sqlite_logical_backup_and_filtered_export_round_trip() {
+    let d = seeded().await;
+    let binary = vec![0xab; 300];
+    let text = "雪 O'Reilly \\n
+\0end";
+    let id = 9_007_199_254_740_993i64;
+    sqlx::query("CREATE TABLE typed (id INTEGER PRIMARY KEY, b BLOB, v TEXT, dt TEXT, j TEXT, missing REAL)")
+        .execute(&d.pool).await.unwrap();
+    sqlx::query("INSERT INTO typed VALUES (?, ?, ?, '2024-02-29', '{\"a\":true}', NULL), (1, NULL, NULL, NULL, NULL, NULL)")
+        .bind(id).bind(&binary).bind(text).execute(&d.pool).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backup = d.backup_database(dir.path()).await.unwrap();
+    let export = d
+        .export_table("typed", "sql", Some("id > 1"), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(export.row_count, 1);
+
+    for (path, expected_rows) in [(backup, 2), (export.file_path, 1)] {
+        let target = SqliteDriver::new(":memory:").await.unwrap();
+        let report = target.restore_sql(&path, None).await.unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let restored: (i64, Vec<u8>, String, String, String, Option<f64>) =
+            sqlx::query_as("SELECT * FROM typed WHERE id > 1")
+                .fetch_one(&target.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            restored,
+            (
+                id,
+                binary.clone(),
+                text.to_string(),
+                "2024-02-29".to_string(),
+                "{\"a\":true}".to_string(),
+                None
+            )
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM typed")
+            .fetch_one(&target.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, expected_rows);
+        if expected_rows == 2 {
+            assert_eq!(
+                target
+                    .get_full_schema("users")
+                    .await
+                    .unwrap()
+                    .triggers
+                    .len(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn csv_parse_failure_rolls_back_created_table() {
+    let d = seeded().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.csv");
+    std::fs::write(&path, "a,b\none,two\nthree").unwrap();
+
+    let error = d
+        .import_csv("csv_failed", path.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("CSV parse error"));
+    let tables = d.list_tables().await.unwrap();
+    assert!(!tables.iter().any(|t| t.name == "csv_failed"));
+}
+
+#[tokio::test]
+async fn staged_commit_rolls_back_when_a_target_row_disappears() {
+    let d = seeded().await;
+    let mut payload = seed_table();
+    payload.deletes = vec![json!({"id": 999})];
+
+    let error = d.commit_staged_changes(payload).await.unwrap_err();
+    assert!(error.to_string().contains("Expected one affected row"));
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM users ORDER BY id")
+        .fetch_all(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(names, ["Alice", "Bob", "Carol"]);
+}
+
+#[tokio::test]
+async fn global_search_matches_literal_wildcards() {
+    let d = seeded().await;
+    d.pool
+        .execute("INSERT INTO users (name) VALUES ('a!%_b'), ('a!otherb')")
+        .await
+        .unwrap();
+    let hits = d.search_text_in_database("!%_").await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].match_count, 1);
+    assert_eq!(hits[0].sample_rows[0]["name"], "a!%_b");
+}
+
+#[tokio::test]
+async fn sqlite_logical_backup_preserves_generated_columns_and_autoincrement_state() {
+    let source = SqliteDriver::new(":memory:").await.unwrap();
+    let target = SqliteDriver::new(":memory:").await.unwrap();
+    source.pool.execute(
+        "CREATE TABLE parent (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
+            state TEXT DEFAULT 'calm' CHECK (state IN ('calm','busy')),
+            name_len INTEGER GENERATED ALWAYS AS (length(name)) STORED
+         );
+         CREATE TABLE child (
+            parent_id INTEGER REFERENCES parent(id), label TEXT, PRIMARY KEY (parent_id,label)
+         ) WITHOUT ROWID;
+         CREATE INDEX child_partial ON child (label) WHERE label <> '';
+         CREATE VIEW z_parent AS SELECT id, name FROM parent;
+         CREATE VIEW a_child AS SELECT z.name, c.label FROM z_parent z JOIN child c ON c.parent_id = z.id;
+         CREATE TRIGGER child_label AFTER INSERT ON child BEGIN
+           UPDATE child SET label = upper(NEW.label)
+           WHERE parent_id = NEW.parent_id AND label = NEW.label;
+         END;
+         INSERT INTO parent(name) VALUES ('first'), ('deleted');
+         INSERT INTO child VALUES (1,'one');
+         DELETE FROM parent WHERE id = 2;",
+    ).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = source.backup_database(dir.path()).await.unwrap();
+    let report = target.restore_sql(&path, None).await.unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let data: Vec<(String, String)> = sqlx::query_as("SELECT name, label FROM a_child")
+        .fetch_all(&target.pool)
+        .await
+        .unwrap();
+    assert_eq!(data, [("first".into(), "ONE".into())]);
+    let computed: (String, i64) = sqlx::query_as("SELECT state, name_len FROM parent")
+        .fetch_one(&target.pool)
+        .await
+        .unwrap();
+    assert_eq!(computed, ("calm".into(), 5));
+    let next = target
+        .pool
+        .execute("INSERT INTO parent(name) VALUES ('next')")
+        .await
+        .unwrap();
+    assert_eq!(next.last_insert_rowid(), 3);
+    target
+        .pool
+        .execute("INSERT INTO child VALUES (3, 'two')")
+        .await
+        .unwrap();
+    let label: String = sqlx::query_scalar("SELECT label FROM child WHERE parent_id = 3")
+        .fetch_one(&target.pool)
+        .await
+        .unwrap();
+    assert_eq!(label, "TWO");
+    assert!(target
+        .pool
+        .execute("INSERT INTO child VALUES (999,'orphan')")
+        .await
+        .is_err());
+    assert!(target
+        .pool
+        .execute("INSERT INTO parent(name) VALUES ('first')")
+        .await
+        .is_err());
+    let ddl = target.get_table_ddl("child").await.unwrap();
+    assert!(ddl.contains("WITHOUT ROWID"));
+    let index: String =
+        sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE name = 'child_partial'")
+            .fetch_one(&target.pool)
+            .await
+            .unwrap();
+    assert!(index.contains("WHERE"));
+}
+
+#[tokio::test]
+async fn sqlite_staged_batch_preserves_adjacent_integer_keys_beyond_javascript_range() {
+    let d = SqliteDriver::new(":memory:").await.unwrap();
+    let large = 9_007_199_254_740_993i64;
+    let adjacent = large - 1;
+    let setup = format!(
+        "CREATE TABLE staged (tenant INTEGER, id INTEGER, label TEXT,
+          counter INTEGER, day TEXT, PRIMARY KEY (tenant,id)) WITHOUT ROWID;
+         INSERT INTO staged VALUES
+          (1,{adjacent},'find-exact',NULL,'2024-01-01'),
+          (1,{large},'find-exact',NULL,'2024-01-01'),
+          (2,{large},'other',NULL,'2024-01-01'),
+          (1,3,'delete',NULL,NULL);"
+    );
+    d.pool.execute(setup.as_str()).await.unwrap();
+    let before = d
+        .get_table_data("staged", 10, 0, Some("tenant = 1"), Some("id"), Some("ASC"))
+        .await
+        .unwrap();
+    assert_eq!(before.rows[0][1], json!(3));
+    assert_eq!(before.rows[1][1], json!(adjacent.to_string()));
+    assert_eq!(before.rows[2][1], json!(large.to_string()));
+    let search = d.search_text_in_database("find-exact").await.unwrap();
+    assert!(search[0]
+        .sample_rows
+        .iter()
+        .any(|row| row["id"] == json!(large.to_string())));
+    let dir = tempfile::tempdir().unwrap();
+    let export = d
+        .export_table("staged", "json", Some("tenant = 1"), dir.path())
+        .await
+        .unwrap();
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(export.file_path).unwrap()).unwrap();
+    assert!(file
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"].as_i64() == Some(large)));
+
+    let payload = StagedCommitPayload {
+        connection_id: "test".into(),
+        table_name: "staged".into(),
+        primary_keys: vec!["tenant".into(), "id".into()],
+        inserts: vec![
+            json!({"tenant": 1, "id": 1, "label": "first", "day": "2024-02-29"}),
+            json!({"tenant": 1, "id": 2, "label": "second", "counter": i64::MIN.to_string()}),
+        ],
+        updates: vec![
+            RowUpdatePayload {
+                primary_key_values: json!({"tenant": 1, "id": large.to_string()}),
+                updated_fields: json!({"label": "changed", "counter": i64::MIN.to_string(), "day": null}),
+            },
+            RowUpdatePayload {
+                primary_key_values: json!({"tenant": 1, "id": adjacent.to_string()}),
+                updated_fields: json!({"label": "adjacent"}),
+            },
+        ],
+        deletes: vec![
+            json!({"tenant": 2, "id": large.to_string()}),
+            json!({"tenant": 1, "id": 3}),
+        ],
+    };
+    assert_eq!(
+        d.commit_staged_changes(payload)
+            .await
+            .unwrap()
+            .affected_rows,
+        6
+    );
+    let rows: Vec<(i64, String, Option<i64>, Option<String>)> =
+        sqlx::query_as("SELECT id, label, counter, day FROM staged ORDER BY id")
+            .fetch_all(&d.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (1, "first".into(), None, Some("2024-02-29".into())),
+            (2, "second".into(), Some(i64::MIN), None),
+            (adjacent, "adjacent".into(), None, Some("2024-01-01".into())),
+            (large, "changed".into(), Some(i64::MIN), None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sqlite_ui_never_shows_null_for_infinite_reals() {
+    let d = SqliteDriver::new(":memory:").await.unwrap();
+    d.pool
+        .execute("CREATE TABLE infs (id INTEGER PRIMARY KEY, x REAL); INSERT INTO infs VALUES (1, 9e999), (2, -9e999), (3, NULL);")
+        .await
+        .unwrap();
+    let ui = d
+        .get_table_data("infs", 10, 0, None, Some("id"), Some("ASC"))
+        .await
+        .unwrap();
+    assert_eq!(ui.rows[0][1], json!("Infinity"));
+    assert_eq!(ui.rows[1][1], json!("-Infinity"));
+    assert_eq!(ui.rows[2][1], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn sqlite_restore_isolates_session_state_for_file_and_memory_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let dump_path = dir.path().join("session.sql");
+    let attached_path = dir.path().join("extra.db");
+    std::fs::write(
+        &dump_path,
+        format!(
+            "CREATE TEMP TABLE leaked_tmp (a INT);\n\
+             ATTACH DATABASE '{}' AS extra;\n\
+             PRAGMA ignore_check_constraints = ON;\n\
+             PRAGMA query_only = ON;\n\
+             SELECT 1;",
+            attached_path.to_string_lossy().replace('\'', "''")
+        ),
+    )
+    .unwrap();
+
+    // 1. File-backed database closes the restore connection
+    let file_db = dir.path().join("file.db");
+    let file_driver = SqliteDriver::new(file_db.to_str().unwrap()).await.unwrap();
+    file_driver
+        .pool
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, x INT CHECK (x > 0));")
+        .await
+        .unwrap();
+    let report = file_driver
+        .restore_sql(dump_path.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    for i in 0..6 {
+        file_driver
+            .pool
+            .execute(format!("INSERT INTO t VALUES ({i}, 1)").as_str())
+            .await
+            .unwrap();
+    }
+    assert!(file_driver
+        .pool
+        .execute("INSERT INTO t VALUES (99, -1)")
+        .await
+        .is_err());
+
+    // 2. In-memory database resets pragmas, detaches attached DBs, and drops temp objects
+    let mem_driver = SqliteDriver::new(":memory:").await.unwrap();
+    mem_driver
+        .pool
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, x INT CHECK (x > 0));")
+        .await
+        .unwrap();
+    let report = mem_driver
+        .restore_sql(dump_path.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    mem_driver
+        .pool
+        .execute("INSERT INTO t VALUES (1, 1)")
+        .await
+        .unwrap();
+    assert!(mem_driver
+        .pool
+        .execute("INSERT INTO t VALUES (2, -1)")
+        .await
+        .is_err());
+    let dbs: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_database_list")
+        .fetch_all(&mem_driver.pool)
+        .await
+        .unwrap();
+    assert!(!dbs.iter().any(|n| n == "extra"), "{dbs:?}");
+    let temps: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sqlite_temp_schema WHERE name = 'leaked_tmp'")
+            .fetch_one(&mem_driver.pool)
+            .await
+            .unwrap();
+    assert_eq!(temps, 0);
+}
+
+#[tokio::test]
+async fn sqlite_logical_backup_handles_trailing_line_comment_in_view_ddl() {
+    let source = SqliteDriver::new(":memory:").await.unwrap();
+    source
+        .pool
+        .execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY);
+             INSERT INTO t VALUES (1);
+             CREATE VIEW v1 AS SELECT id FROM t -- trailing view comment\n;
+             CREATE VIEW v2 AS SELECT id FROM v1;",
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backup = source.backup_database(dir.path()).await.unwrap();
+    let target = SqliteDriver::new(":memory:").await.unwrap();
+    let report = target.restore_sql(&backup, None).await.unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let val: i64 = sqlx::query_scalar("SELECT id FROM v2")
+        .fetch_one(&target.pool)
+        .await
+        .unwrap();
+    assert_eq!(val, 1);
+}
+
+#[tokio::test]
+async fn sqlite_staged_commit_allows_raise_ignore_trigger_and_coerces_only_canonical_large_ints() {
+    let d = SqliteDriver::new(":memory:").await.unwrap();
+    let big = 9_007_199_254_740_993i64;
+    d.pool
+        .execute(
+            format!(
+                "CREATE TABLE guarded (id INTEGER PRIMARY KEY, locked INT, val TEXT);
+                 INSERT INTO guarded VALUES (1, 1, 'keep');
+                 CREATE TRIGGER tr_ignore BEFORE UPDATE ON guarded WHEN OLD.locked = 1 BEGIN SELECT RAISE(IGNORE); END;
+                 CREATE TABLE untyped_pk (id PRIMARY KEY, v TEXT);
+                 INSERT INTO untyped_pk VALUES ({big}, 'old');
+                 CREATE TABLE leading_zero (id INTEGER PRIMARY KEY, code);
+                 INSERT INTO leading_zero VALUES (1, '007');
+                 CREATE TABLE strict_text (id INTEGER PRIMARY KEY, tag TEXT) STRICT;
+                 INSERT INTO strict_text VALUES (1, 'initial');"
+            )
+            .as_str(),
+        )
+        .await
+        .unwrap();
+
+    // Finding 11: RAISE(IGNORE) succeeds when row exists; missing row fails
+    let guarded_ok = StagedCommitPayload {
+        connection_id: "c".into(),
+        table_name: "guarded".into(),
+        primary_keys: vec!["id".into()],
+        inserts: vec![],
+        updates: vec![RowUpdatePayload {
+            primary_key_values: json!({"id": 1}),
+            updated_fields: json!({"val": "changed"}),
+        }],
+        deletes: vec![],
+    };
+    d.commit_staged_changes(guarded_ok).await.unwrap();
+    let guarded_missing = StagedCommitPayload {
+        connection_id: "c".into(),
+        table_name: "guarded".into(),
+        primary_keys: vec!["id".into()],
+        inserts: vec![],
+        updates: vec![RowUpdatePayload {
+            primary_key_values: json!({"id": 999}),
+            updated_fields: json!({"val": "changed"}),
+        }],
+        deletes: vec![],
+    };
+    assert!(d.commit_staged_changes(guarded_missing).await.is_err());
+
+    // Finding 12: untyped PK > 2^53 matches; '007' in INT stays TEXT '007';
+    // large integer string in STRICT TEXT stays TEXT.
+    let ui = d
+        .get_table_data("untyped_pk", 10, 0, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ui.rows[0][0], json!(big.to_string()));
+    let untyped_ok = StagedCommitPayload {
+        connection_id: "c".into(),
+        table_name: "untyped_pk".into(),
+        primary_keys: vec!["id".into()],
+        inserts: vec![],
+        updates: vec![RowUpdatePayload {
+            primary_key_values: json!({"id": ui.rows[0][0]}),
+            updated_fields: json!({"v": "new"}),
+        }],
+        deletes: vec![],
+    };
+    d.commit_staged_changes(untyped_ok).await.unwrap();
+    let v: String = sqlx::query_scalar("SELECT v FROM untyped_pk")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(v, "new");
+
+    let zero_ok = StagedCommitPayload {
+        connection_id: "c".into(),
+        table_name: "leading_zero".into(),
+        primary_keys: vec!["id".into()],
+        inserts: vec![],
+        updates: vec![RowUpdatePayload {
+            primary_key_values: json!({"id": 1}),
+            updated_fields: json!({"code": "009007199254740993"}),
+        }],
+        deletes: vec![],
+    };
+    d.commit_staged_changes(zero_ok).await.unwrap();
+    let (ty, val): (String, String) =
+        sqlx::query_as("SELECT typeof(code), CAST(code AS TEXT) FROM leading_zero WHERE id = 1")
+            .fetch_one(&d.pool)
+            .await
+            .unwrap();
+    assert_eq!((ty.as_str(), val.as_str()), ("text", "009007199254740993"));
+
+    let strict_ok = StagedCommitPayload {
+        connection_id: "c".into(),
+        table_name: "strict_text".into(),
+        primary_keys: vec!["id".into()],
+        inserts: vec![],
+        updates: vec![RowUpdatePayload {
+            primary_key_values: json!({"id": 1}),
+            updated_fields: json!({"tag": big.to_string()}),
+        }],
+        deletes: vec![],
+    };
+    d.commit_staged_changes(strict_ok).await.unwrap();
+    let tag: String = sqlx::query_scalar("SELECT tag FROM strict_text WHERE id = 1")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(tag, big.to_string());
+}
+
+#[tokio::test]
+async fn staged_edit_never_saves_a_blob_placeholder() {
+    let d = seeded().await;
+    let mut payload = seed_table();
+    payload.inserts.clear();
+    payload.deletes.clear();
+    payload.updates = vec![crate::models::RowUpdatePayload {
+        primary_key_values: serde_json::json!({ "id": 1 }),
+        updated_fields: serde_json::json!({ "name": "<BLOB 12 bytes>" }),
+    }];
+    let err = d.commit_staged_changes(payload).await.unwrap_err();
+    assert!(err.message().contains("binary"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn failed_writes_are_rolled_back_before_the_error_is_returned() {
+    let d = seeded().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.csv");
+    std::fs::write(&path, "a,b\none,two\nthree").unwrap();
+    // Several pooled connections, so the next read can use another one.
+    let (a, b, c) = tokio::join!(d.pool.acquire(), d.pool.acquire(), d.pool.acquire());
+    drop((a.unwrap(), b.unwrap(), c.unwrap()));
+
+    let mut duplicate = seed_table();
+    duplicate.updates.clear();
+    duplicate.deletes.clear();
+    duplicate.inserts = vec![
+        json!({"name": "Eve", "email": "eve@x.com"}),
+        json!({"name": "Eve", "email": "eve@x.com"}),
+    ];
+    for i in 0..300 {
+        d.import_csv("csv_failed", path.to_str().unwrap())
+            .await
+            .unwrap_err();
+        // New SQL text each time: a cached statement would not touch the lock.
+        let read = d
+            .execute_query(&format!("SELECT {i} AS a FROM users"))
+            .await;
+        assert!(read.is_ok(), "after import {i}: {read:?}");
+        d.commit_staged_changes(duplicate.clone())
+            .await
+            .unwrap_err();
+        let read = d
+            .execute_query(&format!("SELECT {i} AS b FROM users"))
+            .await;
+        assert_eq!(read.unwrap().rows.len(), 3, "after commit {i}");
+    }
 }

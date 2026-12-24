@@ -1,4 +1,3 @@
-use super::super::json_file;
 use super::*;
 use crate::models::{DatabaseDriverType, EnvironmentTag};
 
@@ -38,16 +37,32 @@ fn profiles_save_load_delete() {
     assert_eq!(loaded.len(), 2);
     assert_eq!(loaded[0].name, "Renamed");
 
-    delete_profile_to(&file, "c2").unwrap();
+    delete_profile_from(&file, "c2").unwrap();
     let loaded = load_profiles_from(&file).unwrap();
     assert_eq!(loaded.len(), 1);
 }
 
-fn delete_profile_to(path: &std::path::Path, id: &str) -> AppResult<()> {
-    json_file::update_list(path, |items: &mut Vec<ConnectionProfile>| {
-        items.retain(|p| p.id != id);
-        Ok(())
-    })
+#[test]
+fn concurrent_profile_saves_do_not_lose_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("connections.json");
+
+    let mut handles = Vec::new();
+    for i in 0..6 {
+        let path = file.clone();
+        handles.push(std::thread::spawn(move || {
+            for j in 0..10 {
+                let id = format!("p-{}-{}", i, j);
+                save_profile_to(&path, profile(&id, &id)).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let loaded = load_profiles_from(&file).unwrap();
+    assert_eq!(loaded.len(), 60);
 }
 
 #[test]

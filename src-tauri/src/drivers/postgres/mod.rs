@@ -1,3 +1,5 @@
+mod backup;
+
 use super::common::{self, staged, Dialect, ParamStyle};
 use super::factory::TlsConfig;
 use super::DatabaseDriver;
@@ -44,25 +46,14 @@ fn to_hex(b: &[u8]) -> String {
     }
 }
 
-/// Bind a JSON scalar to a Postgres query placeholder.
-fn bind_json<'q>(
-    q: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
-    v: &'q serde_json::Value,
-) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    match v {
-        serde_json::Value::Null => q.bind(None::<String>),
-        serde_json::Value::Bool(b) => q.bind(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                q.bind(i)
-            } else {
-                q.bind(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        serde_json::Value::String(s) => q.bind(s.as_str()),
-        // Rejected by staged-plan validation; render as text if reached.
-        other => q.bind(other.to_string()),
-    }
+#[derive(sqlx::FromRow)]
+struct StagedColumn {
+    qualified_table: String,
+    name: String,
+    sql_type: String,
+    primary_key: bool,
+    json: bool,
+    is_array: bool,
 }
 
 impl PostgresDriver {
@@ -111,19 +102,105 @@ impl PostgresDriver {
         })
     }
 
-    /// Validate staged payload against live metadata and build the bound plan.
     async fn staged_plan(
-        &self,
+        conn: &mut sqlx::PgConnection,
         payload: &StagedCommitPayload,
     ) -> AppResult<Vec<staged::BoundStatement>> {
-        let cols = self.get_table_schema(&payload.table_name).await?;
-        let pk: Vec<String> = cols
+        let name = &payload.table_name;
+        let path = if name.starts_with('"') || name.contains(".\"") {
+            name.clone()
+        } else {
+            qi_path(name)
+        };
+        let cols: Vec<StagedColumn> = sqlx::query_as(
+            "WITH RECURSIVE target AS (
+                SELECT COALESCE(
+                    (SELECT c.oid FROM pg_catalog.pg_class c
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = 'public' AND c.relname = $1),
+                    pg_catalog.to_regclass($2)::oid
+                ) AS oid
+             ), attrs AS (
+                SELECT a.attrelid, a.attnum, a.attname, a.atttypid, a.atttypmod
+                FROM pg_catalog.pg_attribute a JOIN target t ON t.oid = a.attrelid
+                WHERE a.attnum > 0 AND NOT a.attisdropped
+             ), type_chain AS (
+                SELECT attnum, atttypid AS oid FROM attrs
+                UNION ALL
+                SELECT c.attnum, t.typbasetype FROM type_chain c
+                JOIN pg_catalog.pg_type t ON t.oid = c.oid WHERE t.typtype = 'd'
+             )
+             SELECT pg_catalog.format('%I.%I', n.nspname, r.relname) AS qualified_table,
+                    a.attname::text AS name,
+                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type,
+                    EXISTS(SELECT 1 FROM pg_catalog.pg_constraint c
+                           WHERE c.conrelid = a.attrelid AND c.contype = 'p' AND a.attnum = ANY(c.conkey)) AS primary_key,
+                    t.oid IN ('pg_catalog.json'::regtype, 'pg_catalog.jsonb'::regtype) AS json,
+                    t.typcategory = 'A' AS is_array
+             FROM attrs a JOIN pg_catalog.pg_class r ON r.oid = a.attrelid
+             JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace
+             JOIN type_chain c ON c.attnum = a.attnum
+             JOIN pg_catalog.pg_type t ON t.oid = c.oid AND t.typtype <> 'd'",
+        )
+        .bind(name)
+        .bind(path)
+        .fetch_all(conn)
+        .await?;
+        let Some(first) = cols.first() else {
+            return Err(AppError::not_found(format!("Table '{}' not found", name)));
+        };
+        let pk: Vec<_> = cols
             .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.clone())
+            .filter(|col| col.primary_key)
+            .map(|col| col.name.clone())
             .collect();
-        let all: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
-        staged::build_staged_plan(Dialect::Ansi, ParamStyle::DollarN, payload, &pk, &all)
+        let all: Vec<_> = cols.iter().map(|col| col.name.clone()).collect();
+        let types: std::collections::HashMap<_, _> =
+            cols.iter().map(|col| (col.name.as_str(), col)).collect();
+        let mut plan = staged::build_staged_plan_with(
+            Dialect::Ansi,
+            payload,
+            &pk,
+            &all,
+            &first.qualified_table,
+            |index, column| {
+                let col = types[column];
+                let ty = &col.sql_type;
+                if col.json {
+                    format!("CAST(${index}::text AS {ty})")
+                } else {
+                    // Record input applies the catalog typmod like column
+                    // assignment, including inside domains and arrays.
+                    // A normal explicit varchar(n) cast silently truncates.
+                    format!(
+                        "(SELECT v FROM pg_catalog.jsonb_to_record(                         pg_catalog.jsonb_build_object('v', ${index}::text::jsonb)) AS input(v {ty}))"
+                    )
+                }
+            },
+            |column, value| {
+                let col = types[column];
+                col.json || (col.is_array && value.is_array())
+            },
+        )?;
+        for statement in &mut plan {
+            for (i, (column, value)) in statement
+                .bind_columns
+                .iter()
+                .zip(&mut statement.binds)
+                .enumerate()
+            {
+                if value.is_null() {
+                    continue;
+                }
+                let is_pk_bind =
+                    statement.exists_sql.is_some() && i >= statement.exists_binds_start;
+                let is_json = types[column.as_str()].json;
+                if is_pk_bind || !is_json || !value.is_string() {
+                    *value = Value::String(value.to_string());
+                }
+            }
+        }
+        Ok(plan)
     }
 
     fn value_to_json(row: &PgRow, i: usize) -> Value {
@@ -141,72 +218,98 @@ impl PostgresDriver {
             .map(|c| c.type_info().name().to_uppercase())
             .unwrap_or_default();
 
-        match type_name.as_str() {
-            "BOOL" | "BOOLEAN" => row
-                .try_get::<bool, _>(i)
-                .map(Value::from)
-                .unwrap_or(Value::Null),
-            "INT2" | "SMALLINT" | "CHAR" => row
-                .try_get::<i16, _>(i)
-                .map(Value::from)
-                .unwrap_or(Value::Null),
+        let float_to_json = |v: f64| -> Value {
+            if v.is_finite() {
+                json!(v)
+            } else if v.is_nan() {
+                Value::String("NaN".to_string())
+            } else if v.is_sign_positive() {
+                Value::String("Infinity".to_string())
+            } else {
+                Value::String("-Infinity".to_string())
+            }
+        };
+
+        let decoded: Result<Value, sqlx::Error> = match type_name.as_str() {
+            "BOOL" | "BOOLEAN" => row.try_get::<bool, _>(i).map(Value::from),
+            "INT2" | "SMALLINT" | "CHAR" => row.try_get::<i16, _>(i).map(Value::from),
             "INT4" | "INT" | "INTEGER" | "SERIAL" | "OID" | "REGCLASS" | "XID" => row
                 .try_get::<i32, _>(i)
                 .map(Value::from)
-                .or_else(|_| row.try_get::<i64, _>(i).map(Value::from))
-                .unwrap_or(Value::Null),
-            "INT8" | "BIGINT" | "BIGSERIAL" => row
-                .try_get::<i64, _>(i)
-                .map(Value::from)
-                .unwrap_or(Value::Null),
+                .or_else(|_| row.try_get::<i64, _>(i).map(Value::from)),
+            "INT8" | "BIGINT" | "BIGSERIAL" => row.try_get::<i64, _>(i).map(Value::from),
             "FLOAT4" | "REAL" => row
                 .try_get::<f32, _>(i)
-                .map(|v| json!(v))
-                .unwrap_or(Value::Null),
-            "FLOAT8" | "DOUBLE PRECISION" => row
-                .try_get::<f64, _>(i)
-                .map(|v| json!(v))
-                .unwrap_or(Value::Null),
+                .map(|v| float_to_json(f64::from(v))),
+            "FLOAT8" | "DOUBLE PRECISION" => row.try_get::<f64, _>(i).map(float_to_json),
             "NUMERIC" | "DECIMAL" => row
                 .try_get::<rust_decimal::Decimal, _>(i)
                 .map(|d| json!(d.to_string()))
-                .or_else(|_| row.try_get::<f64, _>(i).map(|f| json!(f)))
-                .unwrap_or(Value::Null),
+                .or_else(|_| row.try_get::<f64, _>(i).map(float_to_json)),
             "DATE" => row
                 .try_get::<chrono::NaiveDate, _>(i)
-                .map(|v| json!(v.to_string()))
-                .unwrap_or(Value::Null),
-            "TIME" | "TIMETZ" => row
+                .map(|v| json!(v.to_string())),
+            "TIME" => row
                 .try_get::<chrono::NaiveTime, _>(i)
-                .map(|v| json!(v.to_string()))
-                .unwrap_or(Value::Null),
+                .map(|v| json!(v.to_string())),
             "TIMESTAMP" => row
                 .try_get::<chrono::NaiveDateTime, _>(i)
-                .map(|v| json!(v.to_string()))
-                .unwrap_or(Value::Null),
+                .map(|v| json!(v.to_string())),
             "TIMESTAMPTZ" => row
                 .try_get::<chrono::DateTime<chrono::Utc>, _>(i)
-                .map(|v| json!(v.to_rfc3339()))
-                .unwrap_or(Value::Null),
-            "JSON" | "JSONB" => row.try_get::<Value, _>(i).unwrap_or(Value::Null),
+                .map(|v| json!(v.to_rfc3339())),
+            "JSON" | "JSONB" => row.try_get::<Value, _>(i),
             "UUID" => row
                 .try_get::<sqlx::types::Uuid, _>(i)
-                .map(|u| json!(u.to_string()))
-                .unwrap_or(Value::Null),
-            "BYTEA" => row
-                .try_get::<Vec<u8>, _>(i)
-                .map(|b| json!(to_hex(&b)))
-                .unwrap_or(Value::Null),
-            _ => row
-                .try_get::<String, _>(i)
-                .map(Value::from)
-                .unwrap_or(Value::Null),
+                .map(|u| json!(u.to_string())),
+            "BYTEA" => row.try_get::<Vec<u8>, _>(i).map(|b| json!(to_hex(&b))),
+            "TEXT[]" | "_TEXT" | "VARCHAR[]" | "_VARCHAR" | "BPCHAR[]" | "_BPCHAR" | "CHAR[]"
+            | "NAME[]" | "_NAME" => row.try_get::<Vec<Option<String>>, _>(i).map(|v| json!(v)),
+            "INT2[]" | "_INT2" => row.try_get::<Vec<Option<i16>>, _>(i).map(|v| json!(v)),
+            "INT4[]" | "_INT4" => row.try_get::<Vec<Option<i32>>, _>(i).map(|v| json!(v)),
+            "INT8[]" | "_INT8" => row.try_get::<Vec<Option<i64>>, _>(i).map(|v| json!(v)),
+            "FLOAT4[]" | "_FLOAT4" => row.try_get::<Vec<Option<f32>>, _>(i).map(|v| {
+                Value::Array(
+                    v.into_iter()
+                        .map(|item| item.map_or(Value::Null, |f| float_to_json(f64::from(f))))
+                        .collect(),
+                )
+            }),
+            "FLOAT8[]" | "_FLOAT8" => row.try_get::<Vec<Option<f64>>, _>(i).map(|v| {
+                Value::Array(
+                    v.into_iter()
+                        .map(|item| item.map_or(Value::Null, float_to_json))
+                        .collect(),
+                )
+            }),
+            "BOOL[]" | "_BOOL" => row.try_get::<Vec<Option<bool>>, _>(i).map(|v| json!(v)),
+            "UUID[]" | "_UUID" => row
+                .try_get::<Vec<Option<sqlx::types::Uuid>>, _>(i)
+                .map(|v| {
+                    Value::Array(
+                        v.into_iter()
+                            .map(|u| u.map_or(Value::Null, |id| Value::String(id.to_string())))
+                            .collect(),
+                    )
+                }),
+            _ => row.try_get::<String, _>(i).map(Value::from),
+        };
+        match decoded {
+            Ok(v) => v,
+            Err(_) => {
+                if let Ok(text) = raw.as_str() {
+                    Value::String(text.to_string())
+                } else {
+                    Value::String(format!("<unreadable {type_name}>"))
+                }
+            }
         }
     }
 
     fn row_to_json(row: &PgRow) -> Vec<Value> {
         (0..row.columns().len())
             .map(|i| Self::value_to_json(row, i))
+            .map(common::exact_ui_value)
             .collect()
     }
 
@@ -225,22 +328,60 @@ impl PostgresDriver {
             .collect()
     }
 
-    /// Primary-key column names for a table in the public schema.
+    async fn resolve_relation(&self, table: &str) -> AppResult<String> {
+        let name: Option<String> = sqlx::query_scalar(
+            "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relname = $1",
+        )
+        .bind(table)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(name.unwrap_or_else(|| {
+            if table.starts_with('"') || table.contains(".\"") {
+                table.to_string()
+            } else {
+                qi_path(table)
+            }
+        }))
+    }
+
+    /// Primary-key column names for a table in the public schema (or schema-qualified fallback).
     async fn pk_columns(&self, table: &str) -> Vec<String> {
+        let qualified = if table.starts_with('"') || table.contains(".\"") {
+            table.to_string()
+        } else {
+            qi_path(table)
+        };
         sqlx::query(
             "SELECT a.attname
              FROM pg_index i
              JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-             WHERE i.indrelid = to_regclass($1) AND i.indisprimary
+             WHERE i.indrelid = COALESCE(to_regclass($1), to_regclass($2)) AND i.indisprimary
              ORDER BY array_position(i.indkey, a.attnum);",
         )
-        .bind(table)
+        .bind(format!("public.{}", qi(table)))
+        .bind(qualified)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default()
         .iter()
         .filter_map(|r| r.try_get::<String, _>("attname").ok())
         .collect()
+    }
+
+    fn sql_row(row: &PgRow) -> AppResult<Vec<(String, String)>> {
+        row.columns()
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                let value = match row.try_get::<Option<&str>, _>(i)? {
+                    None => "NULL".to_string(),
+                    Some(text) => format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''")),
+                };
+                Ok((column.name().to_string(), value))
+            })
+            .collect()
     }
 }
 
@@ -457,7 +598,7 @@ impl DatabaseDriver for PostgresDriver {
                         name,
                         timing,
                         event,
-                        qi_path(table),
+                        qi(table),
                         body
                     ),
                     name,
@@ -634,7 +775,8 @@ impl DatabaseDriver for PostgresDriver {
         &self,
         payload: &StagedCommitPayload,
     ) -> AppResult<StagedDiffSummary> {
-        let plan = self.staged_plan(payload).await?;
+        let mut conn = self.pool.acquire().await?;
+        let plan = Self::staged_plan(&mut conn, payload).await?;
         Ok(staged::diff_from_plan(payload, &plan))
     }
 
@@ -642,7 +784,6 @@ impl DatabaseDriver for PostgresDriver {
         &self,
         payload: StagedCommitPayload,
     ) -> AppResult<QueryResultData> {
-        let plan = self.staged_plan(&payload).await?;
         let start = Instant::now();
 
         let mut tx = self
@@ -650,17 +791,31 @@ impl DatabaseDriver for PostgresDriver {
             .begin()
             .await
             .db_with(|e| format!("Transaction begin failed: {}", e))?;
+        let plan = Self::staged_plan(&mut tx, &payload).await?;
 
         let mut total_affected = 0;
         for stmt in &plan {
+            if let Some(exists_sql) = &stmt.exists_sql {
+                let lock_sql = format!("{exists_sql} FOR UPDATE");
+                let mut check = sqlx::query(&lock_sql);
+                for v in stmt.pk_binds() {
+                    check = check.bind(v.as_str());
+                }
+                let found = check
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .db_with(|e| format!("Failed checking target row '{}': {}", stmt.preview, e))?;
+                stmt.check_existing_row(found.is_some())?;
+            }
             let mut q = sqlx::query(&stmt.sql);
             for v in &stmt.binds {
-                q = bind_json(q, v);
+                q = q.bind(v.as_str());
             }
             let res = q
                 .execute(&mut *tx)
                 .await
                 .db_with(|e| format!("Failed executing '{}': {}", stmt.preview, e))?;
+            stmt.check_rows_affected(res.rows_affected())?;
             total_affected += res.rows_affected();
         }
 
@@ -683,15 +838,16 @@ impl DatabaseDriver for PostgresDriver {
 
     /// Postgres has no SHOW CREATE TABLE — synthesize DDL from catalog metadata.
     async fn get_table_ddl(&self, table: &str) -> AppResult<String> {
+        let relation = self.resolve_relation(table).await?;
         // Views first
         let view_def: Option<String> = sqlx::query("SELECT pg_get_viewdef(to_regclass($1)) AS v;")
-            .bind(format!("{}.{}", SCHEMA, table))
+            .bind(&relation)
             .fetch_one(&self.pool)
             .await
             .ok()
             .and_then(|r| r.try_get("v").ok().flatten());
         if let Some(v) = view_def {
-            return Ok(format!("CREATE VIEW {} AS\n{}", qi_path(table), v));
+            return Ok(format!("CREATE VIEW {} AS\n{}", relation, v));
         }
 
         let cols = self.get_table_schema(table).await?;
@@ -720,7 +876,7 @@ impl DatabaseDriver for PostgresDriver {
         }
         Ok(format!(
             "CREATE TABLE {} (\n  {}\n)",
-            qi_path(table),
+            relation,
             lines.join(",\n  ")
         ))
     }
@@ -730,7 +886,7 @@ impl DatabaseDriver for PostgresDriver {
             "vacuum" => {
                 // VACUUM cannot run inside a transaction block — pool.exec is fine.
                 let sql = match table {
-                    Some(t) => format!("VACUUM ANALYZE {};", qi_path(t)),
+                    Some(t) => format!("VACUUM ANALYZE {};", self.resolve_relation(t).await?),
                     None => "VACUUM ANALYZE;".to_string(),
                 };
                 sqlx::query(&sql)
@@ -741,7 +897,7 @@ impl DatabaseDriver for PostgresDriver {
             }
             "analyze" => {
                 let sql = match table {
-                    Some(t) => format!("ANALYZE {};", qi_path(t)),
+                    Some(t) => format!("ANALYZE {};", self.resolve_relation(t).await?),
                     None => "ANALYZE;".to_string(),
                 };
                 sqlx::query(&sql)
@@ -752,7 +908,7 @@ impl DatabaseDriver for PostgresDriver {
             }
             "reindex" => {
                 let sql = match table {
-                    Some(t) => format!("REINDEX TABLE {};", qi_path(t)),
+                    Some(t) => format!("REINDEX TABLE {};", self.resolve_relation(t).await?),
                     None => format!("REINDEX SCHEMA {};", SCHEMA),
                 };
                 sqlx::query(&sql)
@@ -786,6 +942,7 @@ impl DatabaseDriver for PostgresDriver {
     async fn search_text_in_database(&self, keyword: &str) -> AppResult<Vec<GlobalSearchResult>> {
         let tables = self.list_tables().await?;
         let mut results = Vec::new();
+        let pattern = common::like_contains(keyword);
 
         for t in tables.iter().filter(|t| t.table_type == "table") {
             let cols = self.get_table_schema(&t.name).await.unwrap_or_default();
@@ -801,16 +958,23 @@ impl DatabaseDriver for PostgresDriver {
 
             for c in text_cols {
                 let sql = format!(
-                    "SELECT * FROM {} WHERE {}::text ILIKE '%' || $1 || '%' LIMIT 5;",
+                    "SELECT * FROM {} WHERE {}::text ILIKE $1 ESCAPE '!' LIMIT 5;",
                     qi(&t.name),
                     qi(&c.name),
                 );
-                if let Ok(rows) = sqlx::query(&sql).bind(keyword).fetch_all(&self.pool).await {
+                if let Ok(rows) = sqlx::query(&sql).bind(&pattern).fetch_all(&self.pool).await {
                     if !rows.is_empty() {
                         let samples: Vec<Value> = rows
                             .iter()
                             .take(3)
-                            .map(|r| Value::Object(Self::row_to_map(r)))
+                            .map(|r| {
+                                Value::Object(
+                                    Self::row_to_map(r)
+                                        .into_iter()
+                                        .map(|(k, v)| (k, common::exact_ui_value(v)))
+                                        .collect(),
+                                )
+                            })
                             .collect();
                         results.push(GlobalSearchResult {
                             table_name: t.name.clone(),
@@ -832,35 +996,6 @@ impl DatabaseDriver for PostgresDriver {
         filter: Option<&str>,
         dest_dir: &std::path::Path,
     ) -> AppResult<ExportResult> {
-        let mut query = format!("SELECT * FROM {}", qi_path(table));
-        if let Some(f) = filter {
-            if !f.trim().is_empty() {
-                query.push_str(&format!(" WHERE {}", f));
-            }
-        }
-        let rows = sqlx::query(&query)
-            .fetch_all(&self.pool)
-            .await
-            .db_with(|e| format!("Export query failed: {}", e))?;
-
-        let headers: Vec<String> = if let Some(first) = rows.first() {
-            first
-                .columns()
-                .iter()
-                .map(|c| c.name().to_string())
-                .collect()
-        } else {
-            self.get_table_schema(table)
-                .await
-                .unwrap_or_default()
-                .iter()
-                .map(|c| c.name.clone())
-                .collect()
-        };
-
-        let maps: Vec<Map<String, Value>> = rows.iter().map(Self::row_to_map).collect();
-        let ddl = self.get_table_ddl(table).await.ok();
-
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         let safe_table: String = table
             .chars()
@@ -873,14 +1008,37 @@ impl DatabaseDriver for PostgresDriver {
             })
             .collect();
 
-        let bytes = common::export_rows_bytes(
-            format,
-            table,
-            ddl.as_deref(),
-            &headers,
-            &maps,
-            Dialect::Ansi,
-        )?;
+        let (bytes, row_count) = if format == "sql" {
+            let (dump, count) = backup::dump(self, Some((table, filter))).await?;
+            (dump.into_bytes(), count)
+        } else {
+            let mut query = format!("SELECT * FROM {}", self.resolve_relation(table).await?);
+            if let Some(f) = filter.filter(|f| !f.trim().is_empty()) {
+                query.push_str(&format!(" WHERE {f}"));
+            }
+            let rows = sqlx::query(&query)
+                .fetch_all(&self.pool)
+                .await
+                .db_with(|e| format!("Export query failed: {}", e))?;
+            let headers: Vec<String> = if let Some(first) = rows.first() {
+                first
+                    .columns()
+                    .iter()
+                    .map(|c| c.name().to_string())
+                    .collect()
+            } else {
+                self.get_table_schema(table)
+                    .await?
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect()
+            };
+            let maps: Vec<_> = rows.iter().map(Self::row_to_map).collect();
+            (
+                common::export_rows_bytes(format, table, &headers, &maps)?,
+                rows.len() as u64,
+            )
+        };
 
         let mut path = dest_dir.to_path_buf();
         path.push(format!(
@@ -900,7 +1058,7 @@ impl DatabaseDriver for PostgresDriver {
 
         Ok(ExportResult {
             file_path: path.to_string_lossy().to_string(),
-            row_count: rows.len() as u64,
+            row_count,
             byte_size: bytes.len() as u64,
             format: format.to_string(),
         })
@@ -920,20 +1078,20 @@ impl DatabaseDriver for PostgresDriver {
             .map(|h| h.trim().to_string())
             .collect();
 
-        let create_sql = common::import_table_ddl(Dialect::Ansi, table, &headers)?;
-        sqlx::query(&create_sql)
-            .execute(&self.pool)
-            .await
-            .db_with(|e| format!("Failed creating table: {}", e))?;
-
-        let insert_sql =
-            common::import_insert_sql(Dialect::Ansi, ParamStyle::DollarN, table, &headers);
-
+        let create_sql = common::import_table_ddl(Dialect::Ansi, &qi(table), &headers)?;
         let mut tx = self
             .pool
             .begin()
             .await
             .db_with(|e| format!("Transaction begin failed: {}", e))?;
+
+        sqlx::query(&create_sql)
+            .execute(&mut *tx)
+            .await
+            .db_with(|e| format!("Failed creating table: {}", e))?;
+
+        let insert_sql =
+            common::import_insert_sql(Dialect::Ansi, ParamStyle::DollarN, &qi(table), &headers);
 
         let mut count: u64 = 0;
         for record in rdr.records() {
@@ -970,8 +1128,9 @@ impl DatabaseDriver for PostgresDriver {
             common::sqldump::DumpDialect::Postgres,
         )?;
         let mut conn = self.pool.acquire().await.map_err(AppError::from)?;
+        conn.close_on_drop();
         let mut report = RestoreReport::new(file_path, reader.compressed());
-        common::sqldump::execute_dump(
+        let run = common::sqldump::execute_dump(
             &mut reader,
             &mut conn,
             &mut report,
@@ -981,7 +1140,10 @@ impl DatabaseDriver for PostgresDriver {
                 ..Default::default()
             },
         )
-        .await?;
+        .await;
+        let closed = conn.close().await;
+        run?;
+        closed?;
         report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(report)
     }
@@ -1000,23 +1162,7 @@ impl DatabaseDriver for PostgresDriver {
             })
             .collect::<String>();
 
-        let mut table_dumps = Vec::new();
-        let mut extras = Vec::new();
-        for t in self.list_tables().await? {
-            let ddl = self.get_table_ddl(&t.name).await.unwrap_or_default();
-            if t.table_type == "table" {
-                let rows = sqlx::query(&format!("SELECT * FROM {}", qi(&t.name)))
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(AppError::from)?;
-                let maps: Vec<Map<String, Value>> = rows.iter().map(Self::row_to_map).collect();
-                table_dumps.push((ddl, t.name.clone(), maps));
-            } else {
-                extras.push(ddl);
-            }
-        }
-
-        let content = common::dump_content(Dialect::Ansi, &table_dumps, &extras);
+        let (content, _) = backup::dump(self, None).await?;
         let mut path = dest_dir.to_path_buf();
         path.push(format!("{}-{}.sql", base, ts));
         std::fs::write(&path, content).db_with(|e| format!("Backup dump failed: {}", e))?;

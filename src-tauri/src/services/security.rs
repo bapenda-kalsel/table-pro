@@ -17,7 +17,9 @@ use crate::models::DatabaseDriverType;
 use crate::services::connections::LiveConnection;
 use sqlparser::ast::Statement;
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -53,7 +55,7 @@ pub fn analyze_sql(sql: &str, engine: &DatabaseDriverType) -> SqlRisk {
         // multi-statement tricks). Fail closed.
         Err(_) => return SqlRisk::Unknown,
     };
-    statements
+    let risk = statements
         .iter()
         .map(stmt_risk)
         .max_by_key(|r| match r {
@@ -61,7 +63,83 @@ pub fn analyze_sql(sql: &str, engine: &DatabaseDriverType) -> SqlRisk {
             SqlRisk::Write => 1,
             SqlRisk::Unknown => 2,
         })
-        .unwrap_or(SqlRisk::Read)
+        .unwrap_or(SqlRisk::Read);
+    if risk == SqlRisk::Read {
+        hidden_write_risk(dialect.as_ref(), sql)
+    } else {
+        risk
+    }
+}
+
+/// Built-in functions that change state from inside a plain `SELECT`.
+/// User-defined functions can write too and cannot be recognised by name;
+/// the approval prompt does not cover those.
+const WRITING_FUNCTIONS: &[&str] = &[
+    "nextval",
+    "setval",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+    "pg_switch_wal",
+    "lo_import",
+    "lo_export",
+    "lo_unlink",
+    "lo_create",
+    "lo_creat",
+    "lo_put",
+    "lo_from_bytea",
+    "dblink",
+    "dblink_exec",
+    "load_extension",
+    "writefile",
+];
+
+/// A statement that parses as a query can still write: data-modifying CTEs,
+/// `SELECT ... INTO`, `WITH ... INSERT`. Look for the keywords anywhere in
+/// the batch instead of walking every AST position that can nest a query.
+/// Literals, quoted identifiers and comments are separate token kinds, so
+/// only real keywords (or an unquoted column of that name) match; a false
+/// positive costs one confirmation.
+fn hidden_write_risk(dialect: &dyn Dialect, sql: &str) -> SqlRisk {
+    let Ok(tokens) = Tokenizer::new(dialect, sql).tokenize() else {
+        return SqlRisk::Unknown;
+    };
+    let significant: Vec<&Token> = tokens
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    if significant.windows(2).any(|pair| {
+        matches!(pair, [Token::Word(w), Token::LParen]
+            if WRITING_FUNCTIONS.iter().any(|f| w.value.eq_ignore_ascii_case(f)))
+    }) {
+        return SqlRisk::Write;
+    }
+    for token in &tokens {
+        match token {
+            Token::Word(w)
+                if w.quote_style.is_none()
+                    && matches!(
+                        w.keyword,
+                        Keyword::INSERT
+                            | Keyword::UPDATE
+                            | Keyword::DELETE
+                            | Keyword::MERGE
+                            | Keyword::INTO
+                    ) =>
+            {
+                return SqlRisk::Write
+            }
+            // MariaDB executes `/*M! ... */`, but the parser skips it as a
+            // comment. (`/*! ... */` is already tokenized as SQL for MySQL.)
+            Token::Whitespace(Whitespace::MultiLineComment(c))
+                if c.starts_with("M!") || c.starts_with('!') =>
+            {
+                return SqlRisk::Unknown
+            }
+            _ => {}
+        }
+    }
+    SqlRisk::Read
 }
 
 /// Classify one parsed statement. Anything not on the read whitelist or
@@ -117,6 +195,108 @@ fn stmt_risk(stmt: &Statement) -> SqlRisk {
 
         _ => SqlRisk::Unknown,
     }
+}
+
+/// Entry points that skip the approval gate splice user SQL into a single
+/// read. The SQLite driver runs every statement in a string, so a second
+/// statement there would execute unreviewed. Refuse it on all engines.
+fn single_statement_tokens(sql: &str, engine: &DatabaseDriverType) -> AppResult<Vec<Token>> {
+    let mut tokens = Tokenizer::new(dialect_for(engine).as_ref(), sql)
+        .tokenize()
+        .map_err(|e| AppError::validation(format!("Invalid SQL: {}", e)))?;
+    while matches!(
+        tokens.last(),
+        Some(Token::Whitespace(_) | Token::SemiColon | Token::EOF)
+    ) {
+        tokens.pop();
+    }
+    if tokens.contains(&Token::SemiColon) {
+        return Err(AppError::validation(
+            "Only a single statement is allowed here. Select one statement and try again.",
+        ));
+    }
+    Ok(tokens)
+}
+
+/// Validate a raw `WHERE` filter from the grid or an export. The filter runs
+/// without an approval prompt, so it must stay a condition: balanced
+/// parentheses, no set operation outside them, and nothing that can write.
+pub fn check_filter(filter: Option<&str>, engine: &DatabaseDriverType) -> AppResult<()> {
+    let Some(filter) = filter else {
+        return Ok(());
+    };
+    let tokens = single_statement_tokens(filter, engine)?;
+    let mut depth = 0i32;
+    for token in &tokens {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(w)
+                if depth == 0
+                    && w.quote_style.is_none()
+                    && matches!(
+                        w.keyword,
+                        Keyword::UNION | Keyword::EXCEPT | Keyword::INTERSECT | Keyword::MINUS
+                    ) =>
+            {
+                return Err(AppError::validation(
+                    "A filter can only be a condition. Run UNION, EXCEPT or INTERSECT from the editor.",
+                ))
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            break;
+        }
+    }
+    if depth != 0 {
+        return Err(AppError::validation(
+            "The filter has unbalanced parentheses.",
+        ));
+    }
+    if hidden_write_risk(dialect_for(engine).as_ref(), filter) != SqlRisk::Read {
+        return Err(AppError::validation(
+            "The filter contains a word or function that can modify data. \
+             Quote it if it is a column name, or run the query from the editor.",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate SQL for the plan view, which must never execute the statement.
+pub fn check_explain(sql: &str, engine: &DatabaseDriverType) -> AppResult<()> {
+    let tokens = single_statement_tokens(sql, engine)?;
+    // ANALYZE only matters as an option, before the statement itself starts;
+    // later on it is an ordinary column name. PostgreSQL accepts it quoted.
+    let runs = tokens
+        .iter()
+        .filter_map(|t| match t {
+            Token::Word(w) => Some(w),
+            _ => None,
+        })
+        .take_while(|w| {
+            !matches!(
+                w.keyword,
+                Keyword::SELECT
+                    | Keyword::WITH
+                    | Keyword::VALUES
+                    | Keyword::TABLE
+                    | Keyword::INSERT
+                    | Keyword::UPDATE
+                    | Keyword::DELETE
+                    | Keyword::REPLACE
+                    | Keyword::MERGE
+            )
+        })
+        .any(|w| {
+            w.value.eq_ignore_ascii_case("ANALYZE") || w.value.eq_ignore_ascii_case("ANALYSE")
+        });
+    if runs {
+        return Err(AppError::validation(
+            "ANALYZE executes the statement. Run EXPLAIN ANALYZE from the editor instead.",
+        ));
+    }
+    Ok(())
 }
 
 struct Approval {

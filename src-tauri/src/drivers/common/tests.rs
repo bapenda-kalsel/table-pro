@@ -179,7 +179,7 @@ fn staged_plan_pg_dollar_params_and_composite_pk() {
     assert_eq!(plan[0].binds, vec![json!(9), json!(1), json!(2)]);
     assert_eq!(
         plan[1].sql,
-        "DELETE FROM \"t\" WHERE \"a\" = $4 AND \"b\" = $5"
+        "DELETE FROM \"t\" WHERE \"a\" = $1 AND \"b\" = $2"
     );
     assert_eq!(plan[1].binds, vec![json!(3), json!(4)]);
 }
@@ -223,37 +223,39 @@ fn export_formats() {
     r2.insert("name".into(), serde_json::Value::Null);
     let rows = vec![r1, r2];
 
-    let csv = export_rows_bytes("csv", "t", None, &headers, &rows, Dialect::Ansi).unwrap();
+    let csv = export_rows_bytes("csv", "t", &headers, &rows).unwrap();
     let csv_s = String::from_utf8(csv).unwrap();
     assert!(csv_s.starts_with("id,name"));
     assert!(csv_s.contains("2,"));
 
-    let json_b = export_rows_bytes("json", "t", None, &headers, &rows, Dialect::Ansi).unwrap();
+    let json_b = export_rows_bytes("json", "t", &headers, &rows).unwrap();
     let arr: Vec<serde_json::Value> = serde_json::from_slice(&json_b).unwrap();
     assert_eq!(arr.len(), 2);
 
-    let sql_b = export_rows_bytes(
-        "sql",
-        "t",
-        Some("CREATE TABLE t (id INT)"),
-        &headers,
-        &rows,
+    let dump = table_dump(
         Dialect::Backtick,
+        "`t`",
+        Some("CREATE TABLE t (id INT)"),
+        rows.iter().map(|row| {
+            Ok(headers
+                .iter()
+                .map(|h| (h.clone(), sql_literal(&row[h])))
+                .collect())
+        }),
     )
     .unwrap();
-    let dump = String::from_utf8(sql_b).unwrap();
     assert!(dump.contains("CREATE TABLE t (id INT);"));
     assert!(dump.contains("INSERT INTO `t` (`id`, `name`) VALUES (1, 'Al');"));
 
-    let xlsx_b = export_rows_bytes("xlsx", "t", None, &headers, &rows, Dialect::Ansi).unwrap();
+    let xlsx_b = export_rows_bytes("xlsx", "t", &headers, &rows).unwrap();
     assert_eq!(&xlsx_b[0..2], &[0x50, 0x4B]); // ZIP magic
 
-    assert!(export_rows_bytes("xml", "t", None, &headers, &rows, Dialect::Ansi).is_err());
+    assert!(export_rows_bytes("xml", "t", &headers, &rows).is_err());
 }
 
 #[test]
 fn import_ddl_and_insert() {
-    let ddl = import_table_ddl(Dialect::Backtick, "income", &["a".into(), "b_1".into()]).unwrap();
+    let ddl = import_table_ddl(Dialect::Backtick, "`income`", &["a".into(), "b_1".into()]).unwrap();
     assert!(ddl.contains("CREATE TABLE IF NOT EXISTS `income` (`a` TEXT, `b_1` TEXT)"));
     assert!(import_table_ddl(Dialect::Ansi, "t", &["bad header!".into()]).is_err());
     assert!(import_table_ddl(Dialect::Ansi, "t", &[]).is_err());
@@ -265,7 +267,12 @@ fn import_ddl_and_insert() {
         &["a".into(), "b".into()],
     );
     assert!(ins.contains("VALUES ($1, $2)"));
-    let ins2 = import_insert_sql(Dialect::Backtick, ParamStyle::Question, "t", &["a".into()]);
+    let ins2 = import_insert_sql(
+        Dialect::Backtick,
+        ParamStyle::Question,
+        "`t`",
+        &["a".into()],
+    );
     assert!(ins2.contains("VALUES (?)"));
 }
 
@@ -359,18 +366,135 @@ fn add_fk_sql_generation() {
 
 #[test]
 fn dump_content_layout() {
-    let mut row = serde_json::Map::new();
-    row.insert("id".into(), json!(1));
-    let dumps = vec![(
-        "CREATE TABLE `t` (`id` INT)".to_string(),
-        "t".to_string(),
-        vec![row],
-    )];
-    let extras = vec!["CREATE TRIGGER trg AFTER INSERT ON t BEGIN END".to_string()];
-    let s = dump_content(Dialect::Backtick, &dumps, &extras);
-    assert!(s.contains("BEGIN TRANSACTION"));
+    let s = table_dump(
+        Dialect::Backtick,
+        "`t`",
+        Some("CREATE TABLE `t` (`id` INT)"),
+        [Ok(vec![("id".to_string(), "1".to_string())])],
+    )
+    .unwrap();
+    let trigger = "CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW BEGIN SET @v = '$$'; END";
+    let s = database_dump(Dialect::Backtick, &[s], &[trigger.to_string()]);
+    assert!(s.contains("START TRANSACTION;"));
     assert!(s.contains("CREATE TABLE `t` (`id` INT);"));
     assert!(s.contains("INSERT INTO `t` (`id`) VALUES (1);"));
-    assert!(s.contains("CREATE TRIGGER"));
-    assert!(s.ends_with("COMMIT;\n"));
+    assert!(s.contains(&format!("DELIMITER $$$\n{trigger}\n$$$\nDELIMITER ;")));
+    assert!(s.contains("COMMIT;\n"));
+    assert!(s.ends_with("SET FOREIGN_KEY_CHECKS = @tablepro_fk;\n"));
+}
+
+#[test]
+fn like_contains_escapes_wildcards_and_escape_character() {
+    assert_eq!(like_contains("a!%_b"), "%a!!!%!_b%");
+}
+
+#[test]
+fn mysql_default_insert_uses_empty_column_list() {
+    let payload = crate::models::StagedCommitPayload {
+        connection_id: "test".into(),
+        table_name: "t".into(),
+        primary_keys: vec![],
+        inserts: vec![json!({})],
+        updates: vec![],
+        deletes: vec![],
+    };
+    let plan = staged::build_staged_plan(
+        Dialect::Backtick,
+        ParamStyle::Question,
+        &payload,
+        &[],
+        &["id".into()],
+    )
+    .unwrap();
+    assert_eq!(plan[0].sql, "INSERT INTO `t` () VALUES ()");
+}
+
+#[test]
+fn ui_integer_values_use_strings_only_outside_javascript_safe_range() {
+    for exact in [-9_007_199_254_740_991i64, 0, 9_007_199_254_740_991] {
+        assert_eq!(exact_ui_value(json!(exact)), json!(exact));
+    }
+    for large in [
+        i64::MIN,
+        -9_007_199_254_740_992,
+        9_007_199_254_740_992,
+        i64::MAX,
+    ] {
+        assert_eq!(exact_ui_value(json!(large)), json!(large.to_string()));
+    }
+    assert_eq!(exact_ui_value(json!(u64::MAX)), json!(u64::MAX.to_string()));
+    assert_eq!(exact_ui_value(json!(1.25)), json!(1.25));
+}
+
+#[test]
+fn dump_handles_trailing_line_comments_and_trailing_dollar_delimiters() {
+    let tbl = table_dump(
+        Dialect::Ansi,
+        "\"t\"",
+        Some("CREATE TABLE t (id INT) -- trailing comment"),
+        [Ok(vec![("id".to_string(), "1".to_string())])],
+    )
+    .unwrap();
+    assert!(tbl.contains("-- trailing comment\n;"), "{tbl}");
+
+    let trig = "CREATE TRIGGER `tr` BEFORE INSERT ON `t` FOR EACH ROW SET NEW.a = @x$";
+    let mysql_dump = database_dump(Dialect::Backtick, &[], &[trig.to_string()]);
+    assert!(mysql_dump.contains("SET NEW.a = @x$\n$$\nDELIMITER ;"));
+    assert!(mysql_dump.contains("SET SESSION time_zone = '+00:00';"));
+    assert!(mysql_dump.contains("SET SESSION time_zone = @tablepro_time_zone;"));
+    assert!(mysql_dump.contains("NO_AUTO_VALUE_ON_ZERO"));
+}
+
+#[test]
+fn staged_plan_emits_existence_checks_for_updates_and_deletes() {
+    let payload = StagedCommitPayload {
+        connection_id: "c".into(),
+        table_name: "t".into(),
+        primary_keys: vec!["a".into(), "b".into()],
+        inserts: vec![json!({"a": 1, "b": 2, "x": 3})],
+        updates: vec![RowUpdatePayload {
+            primary_key_values: json!({"a": 1, "b": 2}),
+            updated_fields: json!({"x": 9}),
+        }],
+        deletes: vec![json!({"a": 3, "b": 4})],
+    };
+    let cols = vec!["a".into(), "b".into(), "x".into()];
+    let pk = vec!["a".into(), "b".into()];
+    let plan = staged::build_staged_plan(Dialect::Ansi, ParamStyle::DollarN, &payload, &pk, &cols)
+        .unwrap();
+    assert!(plan[0].exists_sql.is_none());
+    assert_eq!(
+        plan[1].exists_sql.as_deref(),
+        Some("SELECT 1 FROM \"t\" WHERE \"a\" = $1 AND \"b\" = $2")
+    );
+    assert_eq!(plan[1].pk_binds(), &[json!(1), json!(2)]);
+    assert_eq!(
+        plan[2].exists_sql.as_deref(),
+        Some("SELECT 1 FROM \"t\" WHERE \"a\" = $1 AND \"b\" = $2")
+    );
+    assert_eq!(plan[2].pk_binds(), &[json!(3), json!(4)]);
+    // Existence check catches disappeared row; rows_affected allows 0 (trigger-suppressed)
+    // and rejects >1.
+    assert!(plan[1].check_existing_row(false).is_err());
+    assert!(plan[1].check_existing_row(true).is_ok());
+    assert!(plan[1].check_rows_affected(0).is_ok());
+    assert!(plan[1].check_rows_affected(1).is_ok());
+    assert!(plan[1].check_rows_affected(2).is_err());
+}
+
+#[test]
+fn filter_ending_in_a_comment_keeps_the_page_limit() {
+    let q = table_data_query(
+        Dialect::Backtick,
+        "t",
+        50,
+        0,
+        Some("a = 1 -- note"),
+        None,
+        None,
+    );
+    assert_eq!(
+        q,
+        "SELECT * FROM `t` WHERE a = 1 -- note\n LIMIT 50 OFFSET 0"
+    );
 }

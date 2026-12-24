@@ -34,9 +34,10 @@ pub struct LiveConnection {
     pub environment: EnvironmentTag,
     /// Unique per session of this profile id; stale-callback guard.
     pub generation: u64,
-    /// Keeps the SSH tunnel alive for the session's lifetime; dropping the
-    /// connection drops the tunnel, which aborts the accept loop.
-    pub _tunnel: Option<SshTunnel>,
+    /// Keeps the SSH tunnel alive for the session's lifetime. The mutex lets
+    /// shutdown take and drop it after the database pool closes, even while a
+    /// timed-out operation still holds an `Arc` to this connection.
+    tunnel: std::sync::Mutex<Option<SshTunnel>>,
     state: std::sync::RwLock<LifecycleState>,
     active_ops: AtomicUsize,
     drained: Notify,
@@ -59,7 +60,7 @@ impl LiveConnection {
             connection_name,
             environment,
             generation,
-            _tunnel: tunnel,
+            tunnel: std::sync::Mutex::new(tunnel),
             state: std::sync::RwLock::new(LifecycleState::Open),
             active_ops: AtomicUsize::new(0),
             drained: Notify::new(),
@@ -70,14 +71,27 @@ impl LiveConnection {
         *self.state.read().unwrap() == LifecycleState::Closing
     }
 
-    /// Wait until no operation leases remain. Callers must have already
-    /// marked the session closing, so no new leases can appear.
+    /// Wait until no operation leases remain. Callers that must return in
+    /// bounded time run this in a background task.
     pub async fn wait_drained(&self) {
         loop {
+            // Register before re-checking the counter: `notify_waiters` has no
+            // memory, so checking first could miss the final operation's drop.
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.active_ops.load(Ordering::SeqCst) == 0 {
                 return;
             }
-            self.drained.notified().await;
+            notified.await;
+        }
+    }
+
+    /// Drop the SSH tunnel after the database pool has closed. Dropping it
+    /// aborts the accept loop and all bridge tasks.
+    pub fn shutdown_tunnel(&self) {
+        if let Some(tunnel) = self.tunnel.lock().unwrap().take() {
+            drop(tunnel);
         }
     }
 }
@@ -105,9 +119,19 @@ impl Drop for OpGuard {
     }
 }
 
+#[derive(Default)]
+struct Sessions {
+    live: HashMap<String, Arc<LiveConnection>>,
+    /// Sessions already out of `live` whose pool is not closed yet.
+    closing: HashMap<String, usize>,
+    /// Bumped by every disconnect, so a connect that was still in progress
+    /// does not bring the session back afterwards.
+    disconnects: HashMap<String, u64>,
+}
+
 #[derive(Clone)]
 pub struct SessionRegistry {
-    inner: Arc<RwLock<HashMap<String, Arc<LiveConnection>>>>,
+    inner: Arc<RwLock<Sessions>>,
     next_generation: Arc<AtomicU64>,
 }
 
@@ -120,7 +144,7 @@ impl Default for SessionRegistry {
 impl SessionRegistry {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(RwLock::new(Sessions::default())),
             next_generation: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -131,7 +155,7 @@ impl SessionRegistry {
 
     /// Snapshot of a live session (no lease). For read-only metadata.
     pub async fn get(&self, id: &str) -> Option<Arc<LiveConnection>> {
-        self.inner.read().await.get(id).cloned()
+        self.inner.read().await.live.get(id).cloned()
     }
 
     /// Acquire an operation lease. Fails when the session is missing or
@@ -140,7 +164,7 @@ impl SessionRegistry {
     pub async fn acquire(&self, id: &str) -> AppResult<OpGuard> {
         let conn = {
             let map = self.inner.read().await;
-            map.get(id).cloned()
+            map.live.get(id).cloned()
         }
         .ok_or_else(|| AppError::NotConnected {
             connection_id: id.to_string(),
@@ -157,17 +181,95 @@ impl SessionRegistry {
         Ok(OpGuard { conn })
     }
 
-    /// Insert a fresh session, replacing any previous one without draining
-    /// (the caller owns replacement ordering).
-    pub async fn insert(&self, id: String, conn: Arc<LiveConnection>) {
-        self.inner.write().await.insert(id, conn);
+    pub async fn disconnect_count(&self, id: &str) -> u64 {
+        let map = self.inner.read().await;
+        map.disconnects.get(id).copied().unwrap_or(0)
     }
 
-    /// Mark the session closing and remove it from the map. The returned
-    /// session must still be drained and closed by the caller.
+    /// Whether a session for `id` is live or still closing.
+    pub async fn in_use(&self, id: &str) -> bool {
+        let map = self.inner.read().await;
+        map.live.contains_key(id) || map.closing.contains_key(id)
+    }
+
+    /// Atomically install a fresh session and mark any replaced session
+    /// closing. Doing both under one lock leaves neither a disconnected gap
+    /// nor a window for new leases on the old session. The caller must close
+    /// the returned session and then call `closed`.
+    ///
+    /// Hands `conn` back when `id` was disconnected since `disconnect_count`.
+    pub async fn insert_replacing(
+        &self,
+        id: &str,
+        conn: Arc<LiveConnection>,
+        disconnect_count: u64,
+    ) -> Result<Option<Arc<LiveConnection>>, Arc<LiveConnection>> {
+        let mut map = self.inner.write().await;
+        if map.disconnects.get(id).copied().unwrap_or(0) != disconnect_count {
+            return Err(conn);
+        }
+        let old = map.live.insert(id.to_string(), conn);
+        if let Some(old) = &old {
+            *old.state.write().unwrap() = LifecycleState::Closing;
+            *map.closing.entry(id.to_string()).or_insert(0) += 1;
+        }
+        Ok(old)
+    }
+
+    /// Mark the session closing and remove it from the live map. The caller
+    /// must close the returned session and then call `closed`.
     pub async fn begin_close(&self, id: &str) -> Option<Arc<LiveConnection>> {
-        let conn = { self.inner.write().await.remove(id) }?;
+        let mut map = self.inner.write().await;
+        *map.disconnects.entry(id.to_string()).or_insert(0) += 1;
+        let conn = map.live.remove(id)?;
         *conn.state.write().unwrap() = LifecycleState::Closing;
+        *map.closing.entry(id.to_string()).or_insert(0) += 1;
         Some(conn)
+    }
+
+    /// A session returned by `begin_close` or `insert_replacing` is closed.
+    pub async fn closed(&self, id: &str) {
+        let mut map = self.inner.write().await;
+        if let Some(count) = map.closing.get_mut(id) {
+            *count -= 1;
+            if *count == 0 {
+                map.closing.remove(id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn session(registry: &SessionRegistry) -> Arc<LiveConnection> {
+        let driver = crate::drivers::sqlite::SqliteDriver::new(":memory:")
+            .await
+            .unwrap();
+        Arc::new(LiveConnection::new(
+            "c1".into(),
+            Box::new(driver),
+            DatabaseDriverType::SQLite,
+            "Conn".into(),
+            EnvironmentTag::Local,
+            registry.bump_generation(),
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_connect_overtaken_by_disconnect_is_not_installed() {
+        let registry = SessionRegistry::new();
+        let count = registry.disconnect_count("c1").await;
+        let conn = session(&registry).await;
+        assert!(registry.begin_close("c1").await.is_none());
+        assert!(registry.insert_replacing("c1", conn, count).await.is_err());
+        assert!(!registry.in_use("c1").await);
+
+        let count = registry.disconnect_count("c1").await;
+        let conn = session(&registry).await;
+        assert!(registry.insert_replacing("c1", conn, count).await.is_ok());
+        assert!(registry.in_use("c1").await);
     }
 }

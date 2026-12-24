@@ -1,3 +1,5 @@
+mod backup;
+
 use super::common::{self, staged, Dialect, ParamStyle};
 use super::factory::TlsConfig;
 use super::DatabaseDriver;
@@ -26,13 +28,44 @@ pub struct MysqlDriver {
     port: u16,
 }
 
+fn mysql_text_literal(text: &str) -> String {
+    if text.contains(['\\', '\0', '\x1a']) {
+        format!(
+            "CONVERT({} USING utf8mb4)",
+            common::binary_literal(text.as_bytes())
+        )
+    } else {
+        format!("'{}'", text.replace('\'', "''"))
+    }
+}
+
 fn qi(ident: &str) -> String {
     Dialect::Backtick.qi(ident)
 }
 
 /// Quote a possibly schema-qualified name (`db`.`table`).
+#[cfg(test)]
 fn qi_path(name: &str) -> String {
     Dialect::Backtick.qi_path(name)
+}
+
+/// Hex digits for a staged value aimed at a binary column. `0x...` is how the
+/// grid displays binary data, so it means those bytes; anything else is text.
+fn binary_input_to_hex(column: &str, value: &Value) -> AppResult<String> {
+    let text = match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let Some(digits) = text.strip_prefix("0x") else {
+        return Ok(text.bytes().map(|b| format!("{:02x}", b)).collect());
+    };
+    if digits.len() % 2 != 0 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::validation(format!(
+            "Column '{}' needs complete hexadecimal bytes after 0x. Long values are shortened in the grid and cannot be edited there.",
+            column
+        )));
+    }
+    Ok(digits.to_string())
 }
 
 fn to_hex(b: &[u8]) -> String {
@@ -56,6 +89,8 @@ fn bind_json<'q>(
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 q.bind(i)
+            } else if let Some(u) = n.as_u64() {
+                q.bind(u)
             } else {
                 q.bind(n.as_f64().unwrap_or(0.0))
             }
@@ -139,6 +174,40 @@ impl MysqlDriver {
     }
 
     /// Validate staged payload against live metadata and build the bound plan.
+    async fn writable_columns(
+        conn: &mut sqlx::MySqlConnection,
+        schema: &str,
+        table: &str,
+    ) -> AppResult<String> {
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+               AND COALESCE(GENERATION_EXPRESSION, '') = '' ORDER BY ORDINAL_POSITION",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(conn)
+        .await?;
+        if columns.is_empty() {
+            return Err(AppError::unsupported(format!(
+                "No writable MySQL columns in {table}"
+            )));
+        }
+        Ok(columns.iter().map(|c| qi(c)).collect::<Vec<_>>().join(", "))
+    }
+
+    async fn resolve_table(&self, name: &str) -> AppResult<(String, String)> {
+        if let Some((schema, table)) = name.split_once('.') {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?)",
+            ).bind(name).fetch_one(&self.pool).await?;
+            if exists == 0 {
+                return Ok((schema.to_string(), table.to_string()));
+            }
+        }
+        Ok((self.database.clone(), name.to_string()))
+    }
+
     async fn staged_plan(
         &self,
         payload: &StagedCommitPayload,
@@ -150,74 +219,236 @@ impl MysqlDriver {
             .map(|c| c.name.clone())
             .collect();
         let all: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
-        staged::build_staged_plan(Dialect::Backtick, ParamStyle::Question, payload, &pk, &all)
+        let types: std::collections::HashMap<_, _> = cols
+            .iter()
+            .map(|c| (c.name.as_str(), c.data_type.as_str()))
+            .collect();
+        let is_binary = |column: &str| {
+            types.get(column).is_some_and(|ty| {
+                let ty = ty.to_ascii_lowercase();
+                let base = ty.split(['(', ' ']).next().unwrap_or_default();
+                base == "binary" || base == "varbinary" || base.ends_with("blob")
+            })
+        };
+        let mut plan = staged::build_staged_plan_with(
+            Dialect::Backtick,
+            payload,
+            &pk,
+            &all,
+            &qi(&payload.table_name),
+            |_, column| {
+                if is_binary(column) {
+                    "UNHEX(?)".to_string()
+                } else {
+                    "?".to_string()
+                }
+            },
+            |_, _| false,
+        )?;
+        for stmt in &mut plan {
+            for (column, value) in stmt.bind_columns.iter().zip(&mut stmt.binds) {
+                if is_binary(column) {
+                    if !value.is_null() {
+                        *value = Value::String(binary_input_to_hex(column, value)?);
+                    }
+                    continue;
+                }
+                if let (Some(ty), Some(text)) = (types.get(column.as_str()), value.as_str()) {
+                    let ty = ty.to_ascii_lowercase();
+                    let base = ty.split(['(', ' ']).next().unwrap_or_default();
+                    if matches!(
+                        base,
+                        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "bit"
+                    ) {
+                        let text = text.trim();
+                        if ty.contains("unsigned") || base == "bit" {
+                            if let Ok(v) = text.parse::<u64>() {
+                                *value = serde_json::json!(v);
+                            }
+                        } else if let Ok(v) = text.parse::<i64>() {
+                            *value = serde_json::json!(v);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(plan)
     }
 
-    fn value_to_json(row: &MySqlRow, i: usize) -> Value {
-        let raw = match row.try_get_raw(i) {
-            Ok(v) => v,
-            Err(_) => return Value::Null,
+    fn temporal_text(row: &MySqlRow, i: usize, ty: &str) -> Result<Option<String>, sqlx::Error> {
+        // sqlx-mysql's `is_null()` reports packed zero dates (`0000-00-00`) as
+        // null; `try_get_unchecked::<&[u8]>` only yields `UnexpectedNullError`
+        // for a real SQL NULL.
+        let bytes = match row.try_get_unchecked::<&[u8], _>(i) {
+            Ok(b) => b,
+            Err(sqlx::Error::ColumnDecode { source, .. })
+                if source.is::<sqlx::error::UnexpectedNullError>() =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
         };
-        if raw.is_null() {
-            return Value::Null;
+        if ty == "TIMESTAMP" {
+            if let Ok(v) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(i) {
+                return Ok(Some(v.naive_utc().to_string()));
+            }
         }
+        // Text-protocol temporal values are ASCII (`YYYY-MM-DD...`); binary
+        // values are length-prefixed with length byte 0, 4, 7, or 11.
+        if bytes.len() >= 10 && bytes[0].is_ascii_digit() && bytes[4] == b'-' {
+            let s = std::str::from_utf8(bytes).map_err(|e| sqlx::Error::ColumnDecode {
+                index: i.to_string(),
+                source: Box::new(e),
+            })?;
+            return Ok(Some(s.to_string()));
+        }
+        let (year, month, day) = match bytes {
+            [] | [0] => (0, 0, 0),
+            [len, y0, y1, month, day, ..]
+                if matches!(*len, 4 | 7 | 11) && bytes.len() == usize::from(*len) + 1 =>
+            {
+                (u16::from_le_bytes([*y0, *y1]), *month, *day)
+            }
+            _ => {
+                return Err(sqlx::Error::ColumnDecode {
+                    index: i.to_string(),
+                    source: "Unexpected binary temporal encoding".into(),
+                })
+            }
+        };
+        let mut text = format!("{year:04}-{month:02}-{day:02}");
+        if ty != "DATE" {
+            let time = bytes.get(5..8).unwrap_or(&[0, 0, 0]);
+            text.push_str(&format!(" {:02}:{:02}:{:02}", time[0], time[1], time[2]));
+            if let Some(us) = bytes.get(8..12) {
+                text.push_str(&format!(
+                    ".{:06}",
+                    u32::from_le_bytes(us.try_into().unwrap())
+                ));
+            }
+        }
+        Ok(Some(text))
+    }
 
+    fn decode_value_to_json(row: &MySqlRow, i: usize) -> Result<Value, String> {
         let type_name = row
             .columns()
             .get(i)
             .map(|c| c.type_info().name().to_uppercase())
             .unwrap_or_default();
-
-        match type_name.as_str() {
+        if matches!(type_name.as_str(), "DATE" | "DATETIME" | "TIMESTAMP") {
+            return match Self::temporal_text(row, i, &type_name) {
+                Ok(Some(s)) => Ok(Value::String(s)),
+                Ok(None) => Ok(Value::Null),
+                Err(_) => Err(type_name),
+            };
+        }
+        let raw = row.try_get_raw(i).map_err(|_| type_name.clone())?;
+        if raw.is_null() {
+            return Ok(Value::Null);
+        }
+        let decoded: Result<Value, sqlx::Error> = match type_name.as_str() {
             t if t.contains("UNSIGNED") && t.contains("INT") => row
                 .try_get::<u64, _>(i)
                 .map(Value::from)
-                .or_else(|_| row.try_get::<i64, _>(i).map(Value::from))
-                .unwrap_or(Value::Null),
-            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "YEAR"
-            | "BIT" | "BOOL" | "BOOLEAN" => row
-                .try_get::<i64, _>(i)
-                .map(Value::from)
-                .unwrap_or(Value::Null),
-            "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => row
-                .try_get::<f64, _>(i)
-                .map(|v| json!(v))
-                .unwrap_or(Value::Null),
-            "DECIMAL" | "NEWDECIMAL" | "NUMERIC" => row
-                .try_get::<rust_decimal::Decimal, _>(i)
-                .map(|d| json!(d.to_string()))
-                .or_else(|_| row.try_get::<f64, _>(i).map(|f| json!(f)))
-                .unwrap_or(Value::Null),
-            "DATE" => row
-                .try_get::<chrono::NaiveDate, _>(i)
-                .map(|v| json!(v.to_string()))
-                .unwrap_or(Value::Null),
+                .or_else(|_| row.try_get::<i64, _>(i).map(Value::from)),
+            "BIT" | "YEAR" => row.try_get_unchecked::<u64, _>(i).map(Value::from),
+            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "BOOL"
+            | "BOOLEAN" => row.try_get::<i64, _>(i).map(Value::from),
+            "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => row.try_get::<f64, _>(i).map(|v| {
+                if v.is_finite() {
+                    json!(v)
+                } else {
+                    Value::String(v.to_string())
+                }
+            }),
+            "DECIMAL" | "NEWDECIMAL" | "NUMERIC" => {
+                row.try_get_unchecked::<String, _>(i).map(Value::from)
+            }
             "TIME" => row
-                .try_get::<chrono::NaiveTime, _>(i)
-                .map(|v| json!(v.to_string()))
-                .unwrap_or(Value::Null),
-            "DATETIME" | "TIMESTAMP" => row
-                .try_get::<chrono::NaiveDateTime, _>(i)
-                .map(|v| json!(v.to_string()))
-                .unwrap_or(Value::Null),
-            "JSON" => row
-                .try_get::<serde_json::Value, _>(i)
-                .unwrap_or(Value::Null),
-            "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY"
-            | "GEOMETRY" => row
-                .try_get::<Vec<u8>, _>(i)
-                .map(|b| json!(to_hex(&b)))
-                .unwrap_or(Value::Null),
-            _ => row
-                .try_get::<String, _>(i)
-                .map(Value::from)
-                .unwrap_or(Value::Null),
+                .try_get::<sqlx::mysql::types::MySqlTime, _>(i)
+                .map(|v| json!(v.to_string())),
+            "JSON" => row.try_get::<serde_json::Value, _>(i),
+            "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY" | "VARBINARY" => {
+                row.try_get::<Vec<u8>, _>(i).map(|b| json!(to_hex(&b)))
+            }
+            "GEOMETRY" => row
+                .try_get_unchecked::<&[u8], _>(i)
+                .map(|b| json!(to_hex(b))),
+            _ => row.try_get_unchecked::<String, _>(i).map(Value::from),
+        };
+        decoded.map_err(|_| type_name)
+    }
+
+    fn value_to_json(row: &MySqlRow, i: usize) -> Value {
+        match Self::decode_value_to_json(row, i) {
+            Ok(v) => v,
+            Err(type_name) => row
+                .try_get_unchecked::<&[u8], _>(i)
+                .map(|bytes| json!(to_hex(bytes)))
+                .unwrap_or_else(|_| json!(format!("<unreadable {type_name}>"))),
         }
+    }
+
+    fn sql_row(row: &MySqlRow) -> AppResult<Vec<(String, String)>> {
+        row.columns()
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                let ty = column.type_info().name();
+                let value = if matches!(ty, "DATE" | "DATETIME" | "TIMESTAMP") {
+                    match Self::temporal_text(row, i, ty).map_err(AppError::from)? {
+                        Some(v) => mysql_text_literal(&v),
+                        None => "NULL".to_string(),
+                    }
+                } else if row.try_get_raw(i)?.is_null() {
+                    "NULL".to_string()
+                } else {
+                    match ty {
+                        "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "BINARY"
+                        | "VARBINARY" => common::binary_literal(row.try_get::<&[u8], _>(i)?),
+                        "DECIMAL" | "NEWDECIMAL" | "NUMERIC" => {
+                            row.try_get_unchecked::<String, _>(i)?
+                        }
+                        "GEOMETRY" => {
+                            let raw = row.try_get_unchecked::<&[u8], _>(i)?;
+                            let (srid_bytes, wkb) = raw.split_at_checked(4).ok_or_else(|| {
+                                AppError::validation("Invalid MySQL geometry value")
+                            })?;
+                            let srid = u32::from_le_bytes(srid_bytes.try_into().unwrap());
+                            if srid == 0 {
+                                format!("ST_GeomFromWKB({}, 0)", common::binary_literal(wkb))
+                            } else {
+                                format!(
+                                    "ST_GeomFromWKB({}, {} /*!80000 , 'axis-order=long-lat' */)",
+                                    common::binary_literal(wkb),
+                                    srid
+                                )
+                            }
+                        }
+                        "JSON" => mysql_text_literal(&row.try_get::<Value, _>(i)?.to_string()),
+                        _ => match Self::decode_value_to_json(row, i) {
+                            Ok(Value::String(s)) => mysql_text_literal(&s),
+                            Ok(value) if !value.is_null() => common::sql_literal(&value),
+                            _ => {
+                                return Err(AppError::unsupported(format!(
+                                    "Cannot export MySQL column '{}' of type {} to SQL",
+                                    column.name(),
+                                    ty
+                                )))
+                            }
+                        },
+                    }
+                };
+                Ok((column.name().to_string(), value))
+            })
+            .collect()
     }
 
     fn row_to_json(row: &MySqlRow) -> Vec<Value> {
         (0..row.columns().len())
             .map(|i| Self::value_to_json(row, i))
+            .map(common::exact_ui_value)
             .collect()
     }
 
@@ -262,7 +493,7 @@ impl DatabaseDriver for MysqlDriver {
         Ok(rows
             .iter()
             .map(|r| {
-                let t: String = r.try_get("TABLE_TYPE").unwrap_or_default();
+                let t: String = r.try_get_unchecked("TABLE_TYPE").unwrap_or_default();
                 TableInfo {
                     name: r.try_get("TABLE_NAME").unwrap_or_default(),
                     table_type: if t == "BASE TABLE" { "table" } else { "view" }.to_string(),
@@ -274,7 +505,7 @@ impl DatabaseDriver for MysqlDriver {
 
     async fn get_table_schema(&self, table: &str) -> AppResult<Vec<TableColumnMetadata>> {
         let rows = sqlx::query(
-            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, CAST(COLUMN_KEY AS CHAR) AS COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT
              FROM information_schema.COLUMNS
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
              ORDER BY ORDINAL_POSITION;",
@@ -288,7 +519,7 @@ impl DatabaseDriver for MysqlDriver {
             .iter()
             .map(|r| TableColumnMetadata {
                 name: r.try_get("COLUMN_NAME").unwrap_or_default(),
-                data_type: r.try_get("COLUMN_TYPE").unwrap_or_default(),
+                data_type: r.try_get_unchecked("COLUMN_TYPE").unwrap_or_default(),
                 is_nullable: r
                     .try_get::<String, _>("IS_NULLABLE")
                     .map(|v| v == "YES")
@@ -390,13 +621,15 @@ impl DatabaseDriver for MysqlDriver {
             .iter()
             .map(|r| {
                 let name: String = r.try_get("TRIGGER_NAME").unwrap_or_default();
-                let event: String = r.try_get("EVENT_MANIPULATION").unwrap_or_default();
-                let timing: String = r.try_get("ACTION_TIMING").unwrap_or_default();
-                let body: String = r.try_get("ACTION_STATEMENT").unwrap_or_default();
+                let event: String = r
+                    .try_get_unchecked("EVENT_MANIPULATION")
+                    .unwrap_or_default();
+                let timing: String = r.try_get_unchecked("ACTION_TIMING").unwrap_or_default();
+                let body: String = r.try_get_unchecked("ACTION_STATEMENT").unwrap_or_default();
                 TriggerInfo {
                     sql: format!(
                         "CREATE TRIGGER {} {} {} ON {} FOR EACH ROW {}",
-                        name,
+                        qi(&name),
                         timing,
                         event,
                         qi(table),
@@ -613,6 +846,18 @@ impl DatabaseDriver for MysqlDriver {
 
         let mut total_affected = 0;
         for stmt in &plan {
+            if let Some(exists_sql) = &stmt.exists_sql {
+                let lock_sql = format!("{exists_sql} FOR UPDATE");
+                let mut check = sqlx::query(&lock_sql);
+                for v in stmt.pk_binds() {
+                    check = bind_json(check, v);
+                }
+                let found = check
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .db_with(|e| format!("Failed checking target row '{}': {}", stmt.preview, e))?;
+                stmt.check_existing_row(found.is_some())?;
+            }
             let mut q = sqlx::query(&stmt.sql);
             for v in &stmt.binds {
                 q = bind_json(q, v);
@@ -621,6 +866,7 @@ impl DatabaseDriver for MysqlDriver {
                 .execute(&mut *tx)
                 .await
                 .db_with(|e| format!("Failed executing '{}': {}", stmt.preview, e))?;
+            stmt.check_rows_affected(res.rows_affected())?;
             total_affected += res.rows_affected();
         }
 
@@ -642,7 +888,8 @@ impl DatabaseDriver for MysqlDriver {
     }
 
     async fn get_table_ddl(&self, table: &str) -> AppResult<String> {
-        let row = sqlx::query(&format!("SHOW CREATE TABLE {}", qi_path(table)))
+        let (schema, name) = self.resolve_table(table).await?;
+        let row = sqlx::query(&format!("SHOW CREATE TABLE {}.{}", qi(&schema), qi(&name)))
             .fetch_one(&self.pool)
             .await
             .map_err(AppError::from)?;
@@ -724,6 +971,7 @@ impl DatabaseDriver for MysqlDriver {
     async fn search_text_in_database(&self, keyword: &str) -> AppResult<Vec<GlobalSearchResult>> {
         let tables = self.list_tables().await?;
         let mut results = Vec::new();
+        let pattern = common::like_contains(keyword);
 
         for t in tables.iter().filter(|t| t.table_type == "table") {
             let cols = self.get_table_schema(&t.name).await.unwrap_or_default();
@@ -740,16 +988,23 @@ impl DatabaseDriver for MysqlDriver {
 
             for c in text_cols {
                 let sql = format!(
-                    "SELECT * FROM {} WHERE {} LIKE CONCAT('%', ?, '%') LIMIT 5;",
+                    "SELECT * FROM {} WHERE {} LIKE ? ESCAPE '!' LIMIT 5;",
                     qi(&t.name),
                     qi(&c.name),
                 );
-                if let Ok(rows) = sqlx::query(&sql).bind(keyword).fetch_all(&self.pool).await {
+                if let Ok(rows) = sqlx::query(&sql).bind(&pattern).fetch_all(&self.pool).await {
                     if !rows.is_empty() {
                         let samples: Vec<Value> = rows
                             .iter()
                             .take(3)
-                            .map(|r| Value::Object(Self::row_to_map(r)))
+                            .map(|r| {
+                                Value::Object(
+                                    Self::row_to_map(r)
+                                        .into_iter()
+                                        .map(|(k, v)| (k, common::exact_ui_value(v)))
+                                        .collect(),
+                                )
+                            })
                             .collect();
                         results.push(GlobalSearchResult {
                             table_name: t.name.clone(),
@@ -771,16 +1026,31 @@ impl DatabaseDriver for MysqlDriver {
         filter: Option<&str>,
         dest_dir: &std::path::Path,
     ) -> AppResult<ExportResult> {
-        let mut query = format!("SELECT * FROM {}", qi_path(table));
-        if let Some(f) = filter {
-            if !f.trim().is_empty() {
-                query.push_str(&format!(" WHERE {}", f));
-            }
+        let (schema, name) = self.resolve_table(table).await?;
+        let mut conn = self.pool.acquire().await?;
+        let path = format!("{}.{}", qi(&schema), qi(&name));
+        let columns = if format == "sql" {
+            conn.close_on_drop();
+            sqlx::query("SET SESSION time_zone = '+00:00'")
+                .execute(&mut *conn)
+                .await?;
+            Self::writable_columns(&mut conn, &schema, &name).await?
+        } else {
+            "*".to_string()
+        };
+        let mut query = format!("SELECT {columns} FROM {path}");
+        if let Some(f) = filter.filter(|f| !f.trim().is_empty()) {
+            query.push_str(&format!(" WHERE {f}"));
         }
         let rows = sqlx::query(&query)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *conn)
             .await
             .db_with(|e| format!("Export query failed: {}", e))?;
+        if format == "sql" {
+            conn.close().await?;
+        } else {
+            drop(conn);
+        }
 
         let headers: Vec<String> = if let Some(first) = rows.first() {
             first
@@ -797,9 +1067,6 @@ impl DatabaseDriver for MysqlDriver {
                 .collect()
         };
 
-        let maps: Vec<Map<String, Value>> = rows.iter().map(Self::row_to_map).collect();
-        let ddl = self.get_table_ddl(table).await.ok();
-
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         let safe_table: String = table
             .chars()
@@ -812,14 +1079,19 @@ impl DatabaseDriver for MysqlDriver {
             })
             .collect();
 
-        let bytes = common::export_rows_bytes(
-            format,
-            table,
-            ddl.as_deref(),
-            &headers,
-            &maps,
-            Dialect::Backtick,
-        )?;
+        let bytes = if format == "sql" {
+            let ddl = self.get_table_ddl(table).await?;
+            let table_sql = common::table_dump(
+                Dialect::Backtick,
+                &qi(&name),
+                Some(&ddl),
+                rows.iter().map(Self::sql_row),
+            )?;
+            common::database_dump(Dialect::Backtick, &[table_sql], &[]).into_bytes()
+        } else {
+            let maps: Vec<_> = rows.iter().map(Self::row_to_map).collect();
+            common::export_rows_bytes(format, table, &headers, &maps)?
+        };
 
         let mut path = dest_dir.to_path_buf();
         path.push(format!(
@@ -846,56 +1118,112 @@ impl DatabaseDriver for MysqlDriver {
     }
 
     async fn import_csv(&self, table: &str, file_path: &str) -> AppResult<u64> {
-        let mut rdr = csv::Reader::from_path(file_path).map_err(|e| {
-            AppError::storage_at(
-                std::path::Path::new(file_path),
-                format!("Cannot open CSV: {}", e),
-            )
-        })?;
-        let headers: Vec<String> = rdr
-            .headers()
-            .map_err(AppError::from)?
-            .iter()
-            .map(|h| h.trim().to_string())
-            .collect();
+        let path = std::path::PathBuf::from(file_path);
+        let (headers, mut rdr) = tokio::task::spawn_blocking(move || {
+            use std::io::Seek;
+            let mut input = std::fs::File::open(&path)
+                .map_err(|e| AppError::storage_at(&path, format!("Cannot open CSV: {e}")))?;
+            // Reuse the validated bytes even if the user edits the source
+            // before the import finishes. The temporary file bounds memory.
+            let mut snapshot = tempfile::tempfile()?;
+            std::io::copy(&mut input, &mut snapshot)?;
+            snapshot.rewind()?;
+            let mut rdr = csv::Reader::from_reader(snapshot);
+            let headers: Vec<String> = rdr
+                .headers()?
+                .iter()
+                .map(|h| h.trim().to_string())
+                .collect();
+            let first_row = rdr.position().clone();
+            let mut record = csv::StringRecord::new();
+            while rdr
+                .read_record(&mut record)
+                .db_with(|e| format!("CSV parse error: {e}"))?
+            {}
+            rdr.seek(first_row)?;
+            Ok::<_, AppError>((headers, rdr))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("CSV validation task failed: {e}")))??;
 
-        let create_sql = common::import_table_ddl(Dialect::Backtick, table, &headers)?;
-        sqlx::query(&create_sql)
-            .execute(&self.pool)
-            .await
-            .db_with(|e| format!("Failed creating table: {}", e))?;
-
-        let insert_sql =
-            common::import_insert_sql(Dialect::Backtick, ParamStyle::Question, table, &headers);
-
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .db_with(|e| format!("Transaction begin failed: {}", e))?;
-
-        let mut count: u64 = 0;
-        for record in rdr.records() {
-            let rec = record.db_with(|e| format!("CSV parse error: {}", e))?;
-            let mut q = sqlx::query(&insert_sql);
-            for i in 0..headers.len() {
-                let v = rec.get(i).unwrap_or("");
-                if v.is_empty() {
-                    q = q.bind(None::<String>);
-                } else {
-                    q = q.bind(v.to_string());
-                }
-            }
-            q.execute(&mut *tx)
+        // `schema.table` means that schema when it exists; otherwise the dot
+        // is part of the name.
+        let (mut schema, mut name) = self.resolve_table(table).await?;
+        let schema_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?)",
+        )
+        .bind(&schema)
+        .fetch_one(&self.pool)
+        .await?;
+        if schema_exists == 0 {
+            (schema, name) = (self.database.clone(), table.to_string());
+        }
+        let table_sql = format!("{}.{}", qi(&schema), qi(&name));
+        // Without IF NOT EXISTS, losing a race to another session fails here
+        // and the cleanup below can never drop a table it did not create.
+        let create_sql = common::import_table_ddl(Dialect::Backtick, &table_sql, &headers)?
+            .replacen("IF NOT EXISTS ", "", 1);
+        let existed: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?)",
+        )
+        .bind(&schema)
+        .bind(&name)
+        .fetch_one(&self.pool)
+        .await
+        .db_with(|e| format!("Failed checking table existence: {}", e))?;
+        let created_table = existed == 0;
+        if created_table {
+            sqlx::query(&create_sql)
+                .execute(&self.pool)
                 .await
-                .db_with(|e| format!("Import failed at row {}: {}", count + 1, e))?;
-            count += 1;
+                .db_with(|e| format!("Failed creating table: {}", e))?;
         }
 
-        tx.commit()
-            .await
-            .db_with(|e| format!("Transaction commit failed: {}", e))?;
-        Ok(count)
+        let insert_sql = common::import_insert_sql(
+            Dialect::Backtick,
+            ParamStyle::Question,
+            &table_sql,
+            &headers,
+        );
+
+        let import_result: AppResult<u64> = async {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .db_with(|e| format!("Transaction begin failed: {}", e))?;
+
+            let mut count: u64 = 0;
+            for record in rdr.records() {
+                let rec = record.db_with(|e| format!("CSV read error: {e}"))?;
+                let mut q = sqlx::query(&insert_sql);
+                for i in 0..headers.len() {
+                    let v = rec.get(i).unwrap_or("");
+                    if v.is_empty() {
+                        q = q.bind(None::<String>);
+                    } else {
+                        q = q.bind(v.to_string());
+                    }
+                }
+                q.execute(&mut *tx)
+                    .await
+                    .db_with(|e| format!("Import failed at row {}: {}", count + 1, e))?;
+                count += 1;
+            }
+
+            tx.commit()
+                .await
+                .db_with(|e| format!("Transaction commit failed: {}", e))?;
+            Ok(count)
+        }
+        .await;
+
+        if import_result.is_err() && created_table {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS {}", table_sql))
+                .execute(&self.pool)
+                .await;
+        }
+        import_result
     }
 
     async fn restore_sql(
@@ -909,8 +1237,9 @@ impl DatabaseDriver for MysqlDriver {
             common::sqldump::DumpDialect::Mysql,
         )?;
         let mut conn = self.pool.acquire().await.map_err(AppError::from)?;
+        conn.close_on_drop();
         let mut report = RestoreReport::new(file_path, reader.compressed());
-        common::sqldump::execute_dump(
+        let run = common::sqldump::execute_mysql_dump(
             &mut reader,
             &mut conn,
             &mut report,
@@ -920,7 +1249,10 @@ impl DatabaseDriver for MysqlDriver {
                 ..Default::default()
             },
         )
-        .await?;
+        .await;
+        let closed = conn.close().await;
+        run?;
+        closed?;
         report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(report)
     }
@@ -939,45 +1271,7 @@ impl DatabaseDriver for MysqlDriver {
             })
             .collect::<String>();
 
-        let mut table_dumps = Vec::new();
-        let mut extras = Vec::new();
-        for t in self.list_tables().await? {
-            let ddl = self.get_table_ddl(&t.name).await.unwrap_or_default();
-            if t.table_type == "table" {
-                let rows = sqlx::query(&format!("SELECT * FROM {}", qi(&t.name)))
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(AppError::from)?;
-                let maps: Vec<Map<String, Value>> = rows.iter().map(Self::row_to_map).collect();
-                table_dumps.push((ddl, t.name.clone(), maps));
-            } else {
-                extras.push(ddl); // view DDL
-            }
-        }
-        // triggers
-        let trgs = sqlx::query(
-            "SELECT TRIGGER_NAME, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT, EVENT_OBJECT_TABLE
-             FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE();",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
-        for r in &trgs {
-            extras.push(format!(
-                "CREATE TRIGGER {} {} {} ON {} FOR EACH ROW {}",
-                r.try_get::<String, _>("TRIGGER_NAME").unwrap_or_default(),
-                r.try_get::<String, _>("ACTION_TIMING").unwrap_or_default(),
-                r.try_get::<String, _>("EVENT_MANIPULATION")
-                    .unwrap_or_default(),
-                qi(&r
-                    .try_get::<String, _>("EVENT_OBJECT_TABLE")
-                    .unwrap_or_default()),
-                r.try_get::<String, _>("ACTION_STATEMENT")
-                    .unwrap_or_default(),
-            ));
-        }
-
-        let content = common::dump_content(Dialect::Backtick, &table_dumps, &extras);
+        let content = backup::dump(self).await?;
         let mut path = dest_dir.to_path_buf();
         path.push(format!("{}-{}.sql", base, ts));
         std::fs::write(&path, content).db_with(|e| format!("Backup dump failed: {}", e))?;
@@ -996,10 +1290,10 @@ impl DatabaseDriver for MysqlDriver {
     async fn get_database_stats(&self) -> AppResult<DatabaseStats> {
         let row = sqlx::query(
             "SELECT
-                SUM(TABLE_TYPE = 'BASE TABLE') AS tables,
-                SUM(TABLE_TYPE = 'VIEW') AS views,
-                COALESCE(SUM(TABLE_ROWS), 0) AS rows_est,
-                COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) AS bytes
+                COUNT(CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN 1 END) AS tables,
+                COUNT(CASE WHEN TABLE_TYPE = 'VIEW' THEN 1 END) AS views,
+                CAST(COALESCE(SUM(TABLE_ROWS), 0) AS UNSIGNED) AS rows_est,
+                CAST(COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) AS UNSIGNED) AS bytes
              FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE();",
         )
         .fetch_one(&self.pool)
@@ -1037,7 +1331,7 @@ impl DatabaseDriver for MysqlDriver {
             .and_then(|r| r.try_get("v"))
             .unwrap_or(16384);
 
-        let bytes: i64 = row.try_get("bytes").unwrap_or(0);
+        let bytes: u64 = row.try_get("bytes").unwrap_or(0);
         let version = self
             .server_version()
             .await
@@ -1047,9 +1341,9 @@ impl DatabaseDriver for MysqlDriver {
             driver_name: "MySQL".to_string(),
             version,
             file_path: Some(format!("{}:{}/{}", self.host, self.port, self.database)),
-            file_size_bytes: bytes.max(0) as u64,
+            file_size_bytes: bytes,
             page_count: if page_size > 0 {
-                (bytes / page_size).max(0) as u64
+                bytes / page_size as u64
             } else {
                 0
             },
@@ -1061,7 +1355,7 @@ impl DatabaseDriver for MysqlDriver {
             view_count: row.try_get::<i64, _>("views").unwrap_or(0).max(0) as u64,
             index_count: idx.max(0) as u64,
             trigger_count: trg.max(0) as u64,
-            total_rows: row.try_get::<i64, _>("rows_est").unwrap_or(0).max(0) as u64,
+            total_rows: row.try_get("rows_est").unwrap_or(0),
         })
     }
 

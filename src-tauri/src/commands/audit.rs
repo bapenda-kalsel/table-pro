@@ -1,6 +1,6 @@
 //! SQL log (in-memory console) + persistent audit trail commands.
 
-use crate::errors::AppResult;
+use crate::errors::{AppError, AppResult};
 use crate::models::{AuditStats, SqlLogEntry};
 use crate::state::AppState;
 use crate::vault;
@@ -32,26 +32,36 @@ pub async fn get_audit_log(
     errors_only: Option<bool>,
     statement_type: Option<String>,
 ) -> AppResult<Vec<SqlLogEntry>> {
-    Ok(vault::load_audit_filtered(
-        limit.map(|l| l as usize),
-        connection_id.as_deref(),
-        text.as_deref(),
-        errors_only.unwrap_or(false),
-        statement_type.as_deref(),
-    ))
+    tokio::task::spawn_blocking(move || {
+        vault::load_audit_filtered(
+            limit.map(|l| l as usize),
+            connection_id.as_deref(),
+            text.as_deref(),
+            errors_only.unwrap_or(false),
+            statement_type.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("audit task failed: {}", e)))
 }
 
 #[tauri::command]
 pub async fn get_audit_stats() -> AppResult<AuditStats> {
-    Ok(vault::audit_stats())
+    tokio::task::spawn_blocking(vault::audit_stats)
+        .await
+        .map_err(|e| AppError::internal(format!("audit task failed: {}", e)))
 }
 
 #[tauri::command]
 pub async fn clear_audit_log() -> AppResult<()> {
-    vault::clear_audit()
+    tokio::task::spawn_blocking(vault::clear_audit)
+        .await
+        .map_err(|e| AppError::internal(format!("audit task failed: {}", e)))?
 }
 
 #[tauri::command]
 pub async fn export_audit_log(format: String) -> AppResult<String> {
-    vault::export_audit(&format)
+    tokio::task::spawn_blocking(move || vault::export_audit(&format))
+        .await
+        .map_err(|e| AppError::internal(format!("audit task failed: {}", e)))?
 }

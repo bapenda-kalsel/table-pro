@@ -29,6 +29,32 @@ fn corrupt_file_is_a_hard_error_not_empty() {
 }
 
 #[test]
+fn invalid_utf8_file_is_corrupt_not_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bad-utf8.json");
+    std::fs::write(&file, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+
+    assert!(matches!(
+        load_list::<Item>(&file).unwrap_err(),
+        AppError::StorageCorrupt { .. }
+    ));
+    assert!(matches!(
+        load_doc::<Item>(&file).unwrap_err(),
+        AppError::StorageCorrupt { .. }
+    ));
+    // update_list must not overwrite the corrupt file.
+    assert!(update_list::<Item, _>(&file, |items| {
+        items.push(Item {
+            id: "x".into(),
+            n: 1,
+        });
+        Ok(())
+    })
+    .is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), vec![0xff, 0xfe, 0x00, 0x01]);
+}
+
+#[test]
 fn save_does_not_destroy_corrupt_file_on_load_failure() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("bad.json");
@@ -44,6 +70,70 @@ fn save_does_not_destroy_corrupt_file_on_load_failure() {
     assert!(res.is_err());
     // Original (corrupt) content is untouched — user can recover it.
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
+}
+
+#[test]
+fn update_list_creates_missing_parent_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("nested").join("sub").join("items.json");
+
+    update_list::<Item, _>(&file, |items| {
+        items.push(Item {
+            id: "a".into(),
+            n: 42,
+        });
+        Ok(())
+    })
+    .unwrap();
+
+    let loaded: Vec<Item> = load_list(&file).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].n, 42);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let lock_file = lock_path_for(&file);
+        assert_eq!(
+            std::fs::metadata(&lock_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn update_list_concurrent_threads_do_not_lose_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("concurrent.json");
+    let threads = 8usize;
+    let per_thread = 20usize;
+
+    let mut handles = Vec::new();
+    for t in 0..threads {
+        let path = file.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..per_thread {
+                update_list::<Item, _>(&path, |items| {
+                    items.push(Item {
+                        id: format!("t{}-i{}", t, i),
+                        n: (t * per_thread + i) as u32,
+                    });
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let loaded: Vec<Item> = load_list(&file).unwrap();
+    assert_eq!(loaded.len(), threads * per_thread);
 }
 
 #[test]
@@ -91,4 +181,16 @@ fn written_file_is_owner_only() {
     .unwrap();
     let mode = std::fs::metadata(&file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+
+    let doc = dir.path().join("doc.json");
+    write_doc_atomic(
+        &doc,
+        &Item {
+            id: "b".into(),
+            n: 2,
+        },
+    )
+    .unwrap();
+    let doc_mode = std::fs::metadata(&doc).unwrap().permissions().mode();
+    assert_eq!(doc_mode & 0o777, 0o600);
 }

@@ -94,13 +94,25 @@ pub async fn add_foreign_key(
     state.approvals.require(
         &guard.conn,
         &format!(
-            "add_fk:{}.{}->{}.{}",
-            spec.table, spec.column, spec.ref_table, spec.ref_column
+            "add_fk:{:?}",
+            (
+                &spec.table,
+                &spec.column,
+                &spec.ref_table,
+                &spec.ref_column,
+                &spec.on_delete,
+                &spec.on_update
+            )
         ),
         confirm_token.as_deref(),
         format!(
-            "Add FOREIGN KEY {}.{} → {}.{}?",
-            spec.table, spec.column, spec.ref_table, spec.ref_column
+            "Add FOREIGN KEY {}.{} → {}.{} (ON DELETE {}, ON UPDATE {})?",
+            spec.table,
+            spec.column,
+            spec.ref_table,
+            spec.ref_column,
+            spec.on_delete,
+            spec.on_update
         ),
     )?;
     state

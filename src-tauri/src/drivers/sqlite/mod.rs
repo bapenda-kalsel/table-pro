@@ -1,4 +1,4 @@
-use super::common::{sqldump, staged, Dialect, ParamStyle};
+use super::common::{self, sqldump, staged, Dialect, ParamStyle};
 use super::DatabaseDriver;
 use crate::errors::{AppError, AppResult, ResultExt};
 use crate::models::{
@@ -8,7 +8,7 @@ use crate::models::{
 };
 use async_trait::async_trait;
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, Row, TypeInfo};
+use sqlx::{Column, Row, TypeInfo, ValueRef};
 use std::time::Instant;
 
 pub struct SqliteDriver {
@@ -42,6 +42,30 @@ fn bind_json<'q>(
     }
 }
 
+/// Commit, or roll back and wait for it. Dropping a transaction only queues
+/// the rollback, and until it runs an in-memory database rejects other
+/// connections with "database schema is locked".
+async fn finish_transaction<T>(
+    tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    result: AppResult<T>,
+) -> AppResult<T> {
+    if result.is_ok() {
+        tx.commit()
+            .await
+            .db_with(|e| format!("Transaction commit failed: {}", e))?;
+    } else {
+        // The original error matters more than a failed rollback.
+        let _ = tx.rollback().await;
+    }
+    result
+}
+
+fn is_blob_placeholder(text: &str) -> bool {
+    text.strip_prefix("<BLOB ")
+        .and_then(|rest| rest.strip_suffix(" bytes>"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl SqliteDriver {
     pub async fn new(path: &str) -> AppResult<Self> {
         let conn_str = if path == ":memory:" {
@@ -70,37 +94,46 @@ impl SqliteDriver {
     fn row_to_json(row: &SqliteRow) -> Vec<serde_json::Value> {
         let mut values = Vec::new();
         for (i, _col) in row.columns().iter().enumerate() {
-            let val = if let Ok(v) = row.try_get::<Option<i64>, _>(i) {
-                match v {
-                    Some(num) => serde_json::json!(num),
-                    None => serde_json::Value::Null,
+            let raw = match row.try_get_raw(i) {
+                Ok(r) => r,
+                Err(_) => {
+                    values.push(serde_json::Value::Null);
+                    continue;
                 }
-            } else if let Ok(v) = row.try_get::<Option<f64>, _>(i) {
-                match v {
-                    Some(num) => serde_json::json!(num),
-                    None => serde_json::Value::Null,
+            };
+            if raw.is_null() {
+                values.push(serde_json::Value::Null);
+                continue;
+            }
+            let val = if let Ok(num) = row.try_get::<i64, _>(i) {
+                serde_json::json!(num)
+            } else if let Ok(num) = row.try_get::<f64, _>(i) {
+                if num.is_finite() {
+                    serde_json::json!(num)
+                } else if num.is_sign_positive() {
+                    serde_json::Value::String("Infinity".to_string())
+                } else {
+                    serde_json::Value::String("-Infinity".to_string())
                 }
-            } else if let Ok(v) = row.try_get::<Option<String>, _>(i) {
-                match v {
-                    Some(s) => serde_json::json!(s),
-                    None => serde_json::Value::Null,
-                }
-            } else if let Ok(v) = row.try_get::<Option<bool>, _>(i) {
-                match v {
-                    Some(b) => serde_json::json!(b),
-                    None => serde_json::Value::Null,
-                }
-            } else if let Ok(v) = row.try_get::<Option<Vec<u8>>, _>(i) {
-                match v {
-                    Some(bytes) => serde_json::json!(format!("<BLOB {} bytes>", bytes.len())),
-                    None => serde_json::Value::Null,
-                }
+            } else if let Ok(s) = row.try_get::<String, _>(i) {
+                serde_json::json!(s)
+            } else if let Ok(b) = row.try_get::<bool, _>(i) {
+                serde_json::json!(b)
+            } else if let Ok(bytes) = row.try_get::<Vec<u8>, _>(i) {
+                serde_json::json!(format!("<BLOB {} bytes>", bytes.len()))
             } else {
-                serde_json::Value::Null
+                serde_json::Value::String(format!("<unreadable {}>", raw.type_info().name()))
             };
             values.push(val);
         }
         values
+    }
+
+    fn row_to_ui_json(row: &SqliteRow) -> Vec<serde_json::Value> {
+        Self::row_to_json(row)
+            .into_iter()
+            .map(common::exact_ui_value)
+            .collect()
     }
 
     fn row_to_map(row: &SqliteRow) -> serde_json::Map<String, serde_json::Value> {
@@ -115,15 +148,35 @@ impl SqliteDriver {
         obj
     }
 
-    /// Literal escaping used by generated SQL (exports & staged-change diff).
-    fn sql_literal(v: &serde_json::Value) -> String {
-        match v {
-            serde_json::Value::Null => "NULL".to_string(),
-            serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
-            _ => format!("'{}'", v.to_string().replace('\'', "''")),
-        }
+    fn sql_row(row: &SqliteRow) -> AppResult<Vec<(String, String)>> {
+        row.columns()
+            .iter()
+            .enumerate()
+            .map(|(i, column)| {
+                let raw = row.try_get_raw(i)?;
+                let value = if raw.is_null() {
+                    "NULL".to_string()
+                } else if raw.type_info().name() == "BLOB" {
+                    common::binary_literal(row.try_get::<&[u8], _>(i)?)
+                } else if let Ok(text) = row.try_get::<&str, _>(i) {
+                    if text.contains('\0') {
+                        format!("CAST({} AS TEXT)", common::binary_literal(text.as_bytes()))
+                    } else {
+                        common::sql_literal(&serde_json::json!(text))
+                    }
+                } else if let Ok(integer) = row.try_get::<i64, _>(i) {
+                    integer.to_string()
+                } else {
+                    let real = row.try_get::<f64, _>(i)?;
+                    match real {
+                        f64::INFINITY => "1e999".to_string(),
+                        f64::NEG_INFINITY => "-1e999".to_string(),
+                        _ => common::sql_literal(&serde_json::json!(real)),
+                    }
+                };
+                Ok((column.name().to_string(), value))
+            })
+            .collect()
     }
 
     /// Validate staged payload against live metadata and build the bound plan.
@@ -138,7 +191,53 @@ impl SqliteDriver {
             .map(|c| c.name.clone())
             .collect();
         let all: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
-        staged::build_staged_plan(Dialect::Ansi, ParamStyle::Question, payload, &pk, &all)
+        let types: std::collections::HashMap<_, _> = cols
+            .iter()
+            .map(|c| (c.name.as_str(), c.data_type.as_str()))
+            .collect();
+        let mut plan =
+            staged::build_staged_plan(Dialect::Ansi, ParamStyle::Question, payload, &pk, &all)?;
+        const MAX_SAFE: u64 = (1 << 53) - 1;
+        for stmt in &mut plan {
+            for (column, value) in stmt.bind_columns.iter().zip(&mut stmt.binds) {
+                // The grid shows binary cells as this placeholder; saving it
+                // would replace the data with the label.
+                if value.as_str().is_some_and(is_blob_placeholder) {
+                    return Err(AppError::validation(format!(
+                        "Column '{}' holds binary data, which cannot be edited in the grid",
+                        column
+                    )));
+                }
+                if let (Some(ty), Some(text)) = (types.get(column.as_str()), value.as_str()) {
+                    let upper = ty.to_ascii_uppercase();
+                    let text_declared =
+                        upper.contains("TEXT") || upper.contains("CHAR") || upper.contains("CLOB");
+                    if !text_declared {
+                        if let Ok(v) = text.parse::<i64>() {
+                            if v.unsigned_abs() > MAX_SAFE && v.to_string() == text {
+                                *value = serde_json::json!(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    async fn writable_columns(conn: &mut sqlx::SqliteConnection, table: &str) -> AppResult<String> {
+        let cols: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_xinfo(?) WHERE hidden = 0 ORDER BY cid",
+        )
+        .bind(table)
+        .fetch_all(conn)
+        .await?;
+        if cols.is_empty() {
+            return Err(AppError::unsupported(format!(
+                "No writable SQLite columns in {table}"
+            )));
+        }
+        Ok(cols.iter().map(|c| qi(c)).collect::<Vec<_>>().join(", "))
     }
 
     /// Full logical backup: DDL + INSERTs for all tables, plus views/triggers/indexes.
@@ -153,44 +252,65 @@ impl SqliteDriver {
         let mut out =
             String::from("-- TablePro backup\nPRAGMA foreign_keys=off;\nBEGIN TRANSACTION;\n\n");
 
-        for t in self.list_tables().await? {
-            if t.table_type != "table" {
-                continue;
-            }
-            if let Ok(ddl) = self.get_table_ddl(&t.name).await {
-                out.push_str(&format!("{};\n", ddl.trim_end_matches(';')));
-            }
-            let rows = sqlx::query(&format!("SELECT * FROM {}", qi(&t.name)))
-                .fetch_all(&self.pool)
-                .await
-                .map_err(AppError::from)?;
-            for r in &rows {
-                let map = Self::row_to_map(r);
-                let cols: Vec<String> = map.keys().map(|k| qi(k)).collect();
-                let vals: Vec<String> = map.values().map(Self::sql_literal).collect();
-                out.push_str(&format!(
-                    "INSERT INTO {} ({}) VALUES ({});\n",
-                    qi(&t.name),
-                    cols.join(", "),
-                    vals.join(", ")
-                ));
-            }
+        let mut tx = self.pool.begin().await?;
+        let tables: Vec<(String, String)> = sqlx::query_as(
+            "SELECT name, sql FROM sqlite_schema
+             WHERE type = 'table' AND sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY name",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let virtual_tables: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pragma_table_list WHERE schema = 'main' AND type = 'virtual'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if virtual_tables != 0 {
+            return Err(AppError::unsupported(
+                "SQLite logical backup does not support virtual tables",
+            ));
+        }
+        for (table, ddl) in tables {
+            let columns = Self::writable_columns(&mut tx, &table).await?;
+            let rows = sqlx::query(&format!("SELECT {columns} FROM {}", qi(&table)))
+                .fetch_all(&mut *tx)
+                .await?;
+            out.push_str(&common::table_dump(
+                Dialect::Ansi,
+                &qi(&table),
+                Some(&ddl),
+                rows.iter().map(Self::sql_row),
+            )?);
             out.push('\n');
         }
-
-        // Views, triggers, and user indexes (DDL already emitted for tables above).
-        let extras = sqlx::query(
-            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('view','trigger','index') AND name NOT LIKE 'sqlite_%';",
+        let has_sequence: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_sequence')",
         )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(AppError::from)?;
-        for r in extras {
-            let s: String = r.try_get("sql").unwrap_or_default();
-            if !s.trim().is_empty() {
-                out.push_str(&format!("{};\n", s.trim_end_matches(';')));
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_sequence {
+            let sequences: Vec<(String, i64)> =
+                sqlx::query_as("SELECT name, seq FROM sqlite_sequence")
+                    .fetch_all(&mut *tx)
+                    .await?;
+            for (table, seq) in sequences {
+                let name = common::sql_literal(&serde_json::json!(table));
+                out.push_str(&format!(
+                    "DELETE FROM sqlite_sequence WHERE name = {name};\nINSERT INTO sqlite_sequence (name, seq) VALUES ({name}, {seq});\n"
+                ));
             }
         }
+
+        // Trigger bodies may refer to views and indexes defined after their tables.
+        let extras: Vec<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND type IN ('view','trigger','index')
+             AND name NOT GLOB 'sqlite_*' ORDER BY (type = 'trigger'), rowid",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for ddl in extras {
+            out.push_str(&format!("{}\n;\n", ddl.trim_end_matches(';')));
+        }
+        tx.commit().await?;
 
         out.push_str("\nCOMMIT;\n");
 
@@ -379,7 +499,7 @@ impl DatabaseDriver for SqliteDriver {
         let mut query = format!("SELECT * FROM {}", qi(table));
         if let Some(f) = filter {
             if !f.trim().is_empty() {
-                query.push_str(&format!(" WHERE {}", f));
+                query.push_str(&super::common::where_clause(f));
             }
         }
 
@@ -419,14 +539,14 @@ impl DatabaseDriver for SqliteDriver {
 
         let mut result_rows = Vec::new();
         for r in &rows {
-            result_rows.push(Self::row_to_json(r));
+            result_rows.push(Self::row_to_ui_json(r));
         }
 
         // Get total rows in table (respecting the active filter for pagination)
         let mut count_sql = format!("SELECT COUNT(*) as total FROM {}", qi(table));
         if let Some(f) = filter {
             if !f.trim().is_empty() {
-                count_sql.push_str(&format!(" WHERE {}", f));
+                count_sql.push_str(&super::common::where_clause(f));
             }
         }
         let total_rows: u64 = sqlx::query(&count_sql)
@@ -474,7 +594,7 @@ impl DatabaseDriver for SqliteDriver {
 
             let mut result_rows = Vec::new();
             for r in &rows {
-                result_rows.push(Self::row_to_json(r));
+                result_rows.push(Self::row_to_ui_json(r));
             }
 
             Ok(QueryResultData {
@@ -617,22 +737,35 @@ impl DatabaseDriver for SqliteDriver {
             .await
             .db_with(|e| format!("Transaction begin failed: {}", e))?;
 
-        let mut total_affected = 0;
-        for stmt in &plan {
-            let mut q = sqlx::query(&stmt.sql);
-            for v in &stmt.binds {
-                q = bind_json(q, v);
+        let written: AppResult<u64> = async {
+            let mut total_affected = 0;
+            for stmt in &plan {
+                if let Some(exists_sql) = &stmt.exists_sql {
+                    let mut check = sqlx::query(exists_sql);
+                    for v in stmt.pk_binds() {
+                        check = bind_json(check, v);
+                    }
+                    let found = check.fetch_optional(&mut *tx).await.db_with(|e| {
+                        format!("Failed checking target row '{}': {}", stmt.preview, e)
+                    })?;
+                    stmt.check_existing_row(found.is_some())?;
+                }
+                let mut q = sqlx::query(&stmt.sql);
+                for v in &stmt.binds {
+                    q = bind_json(q, v);
+                }
+                let res = q
+                    .execute(&mut *tx)
+                    .await
+                    .db_with(|e| format!("Failed executing '{}': {}", stmt.preview, e))?;
+                stmt.check_rows_affected(res.rows_affected())?;
+                total_affected += res.rows_affected();
             }
-            let res = q
-                .execute(&mut *tx)
-                .await
-                .db_with(|e| format!("Failed executing '{}': {}", stmt.preview, e))?;
-            total_affected += res.rows_affected();
-        }
 
-        tx.commit()
-            .await
-            .db_with(|e| format!("Transaction commit failed: {}", e))?;
+            Ok(total_affected)
+        }
+        .await;
+        let total_affected = finish_transaction(tx, written).await?;
 
         let execution_time_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -728,7 +861,7 @@ impl DatabaseDriver for SqliteDriver {
     async fn search_text_in_database(&self, keyword: &str) -> AppResult<Vec<GlobalSearchResult>> {
         let tables = self.list_tables().await?;
         let mut results = Vec::new();
-        let sanitized_keyword = keyword.replace('\'', "''");
+        let pattern = common::like_contains(keyword);
 
         for table in tables {
             let schema = self.get_table_schema(&table.name).await?;
@@ -742,16 +875,24 @@ impl DatabaseDriver for SqliteDriver {
 
                 if is_text {
                     let search_sql = format!(
-                        "SELECT * FROM {} WHERE {} LIKE '%{}%' LIMIT 5;",
+                        "SELECT * FROM {} WHERE {} LIKE ? ESCAPE '!' LIMIT 5;",
                         qi(&table.name),
-                        qi(&col.name),
-                        sanitized_keyword
+                        qi(&col.name)
                     );
-                    if let Ok(rows) = sqlx::query(&search_sql).fetch_all(&self.pool).await {
+                    if let Ok(rows) = sqlx::query(&search_sql)
+                        .bind(&pattern)
+                        .fetch_all(&self.pool)
+                        .await
+                    {
                         if !rows.is_empty() {
                             let mut samples = Vec::new();
                             for r in rows.iter().take(3) {
-                                samples.push(serde_json::Value::Object(Self::row_to_map(r)));
+                                samples.push(serde_json::Value::Object(
+                                    Self::row_to_map(r)
+                                        .into_iter()
+                                        .map(|(k, v)| (k, common::exact_ui_value(v)))
+                                        .collect(),
+                                ));
                             }
                             results.push(GlobalSearchResult {
                                 table_name: table.name.clone(),
@@ -775,10 +916,16 @@ impl DatabaseDriver for SqliteDriver {
         filter: Option<&str>,
         dest_dir: &std::path::Path,
     ) -> AppResult<ExportResult> {
-        let mut query = format!("SELECT * FROM {}", qi(table));
+        let columns = if format == "sql" {
+            let mut conn = self.pool.acquire().await?;
+            Self::writable_columns(&mut conn, table).await?
+        } else {
+            "*".to_string()
+        };
+        let mut query = format!("SELECT {columns} FROM {}", qi(table));
         if let Some(f) = filter {
             if !f.trim().is_empty() {
-                query.push_str(&format!(" WHERE {}", f));
+                query.push_str(&super::common::where_clause(f));
             }
         }
         let rows = sqlx::query(&query)
@@ -844,21 +991,13 @@ impl DatabaseDriver for SqliteDriver {
                 )
             }
             "sql" => {
-                let mut out = String::new();
-                if let Ok(ddl) = self.get_table_ddl(table).await {
-                    out.push_str(&format!("{};\n\n", ddl.trim_end_matches(';')));
-                }
-                for r in &rows {
-                    let map = Self::row_to_map(r);
-                    let cols: Vec<String> = map.keys().map(|k| qi(k)).collect();
-                    let vals: Vec<String> = map.values().map(Self::sql_literal).collect();
-                    out.push_str(&format!(
-                        "INSERT INTO {} ({}) VALUES ({});\n",
-                        qi(table),
-                        cols.join(", "),
-                        vals.join(", ")
-                    ));
-                }
+                let ddl = self.get_table_ddl(table).await?;
+                let out = common::table_dump(
+                    Dialect::Ansi,
+                    &qi(table),
+                    Some(&ddl),
+                    rows.iter().map(Self::sql_row),
+                )?;
                 ("sql", out.into_bytes())
             }
             "xlsx" => {
@@ -959,46 +1098,48 @@ impl DatabaseDriver for SqliteDriver {
             qi(table),
             col_defs.join(", ")
         );
-        sqlx::query(&create_sql)
-            .execute(&self.pool)
-            .await
-            .db_with(|e| format!("Failed creating table: {}", e))?;
-
-        let placeholders: Vec<String> = headers.iter().map(|_| "?".to_string()).collect();
-        let insert_sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            qi(table),
-            headers.iter().map(|h| qi(h)).collect::<Vec<_>>().join(", "),
-            placeholders.join(", ")
-        );
-
         let mut tx = self
             .pool
             .begin()
             .await
             .db_with(|e| format!("Transaction begin failed: {}", e))?;
 
-        let mut count: u64 = 0;
-        for record in rdr.records() {
-            let rec = record.db_with(|e| format!("CSV parse error: {}", e))?;
-            let mut q = sqlx::query(&insert_sql);
-            for i in 0..headers.len() {
-                let v = rec.get(i).unwrap_or("");
-                if v.is_empty() {
-                    q = q.bind(None::<String>);
-                } else {
-                    q = q.bind(v.to_string());
-                }
-            }
-            q.execute(&mut *tx)
+        let written: AppResult<u64> = async {
+            sqlx::query(&create_sql)
+                .execute(&mut *tx)
                 .await
-                .db_with(|e| format!("Import failed at row {}: {}", count + 1, e))?;
-            count += 1;
-        }
+                .db_with(|e| format!("Failed creating table: {}", e))?;
 
-        tx.commit()
-            .await
-            .db_with(|e| format!("Transaction commit failed: {}", e))?;
+            let placeholders: Vec<String> = headers.iter().map(|_| "?".to_string()).collect();
+            let insert_sql = format!(
+                "INSERT INTO {} ({}) VALUES ({})",
+                qi(table),
+                headers.iter().map(|h| qi(h)).collect::<Vec<_>>().join(", "),
+                placeholders.join(", ")
+            );
+
+            let mut count: u64 = 0;
+            for record in rdr.records() {
+                let rec = record.db_with(|e| format!("CSV parse error: {}", e))?;
+                let mut q = sqlx::query(&insert_sql);
+                for i in 0..headers.len() {
+                    let v = rec.get(i).unwrap_or("");
+                    if v.is_empty() {
+                        q = q.bind(None::<String>);
+                    } else {
+                        q = q.bind(v.to_string());
+                    }
+                }
+                q.execute(&mut *tx)
+                    .await
+                    .db_with(|e| format!("Import failed at row {}: {}", count + 1, e))?;
+                count += 1;
+            }
+
+            Ok(count)
+        }
+        .await;
+        let count = finish_transaction(tx, written).await?;
 
         Ok(count)
     }
@@ -1013,46 +1154,164 @@ impl DatabaseDriver for SqliteDriver {
             std::path::Path::new(file_path),
             sqldump::DumpDialect::Sqlite,
         )?;
-        let mut conn = self.pool.acquire().await.map_err(AppError::from)?;
+        let pool = self.pool.clone();
+        let in_memory = self.db_path == ":memory:"
+            || self.db_path.contains("mode=memory")
+            || self.db_path.contains(":memory:");
+        let file_path = file_path.to_owned();
+        // Let cleanup finish even if the caller stops waiting for the
+        // restore. The only live connection may hold an in-memory database.
+        tokio::spawn(async move {
+            let mut conn = pool.acquire().await?;
 
-        // Restore-friendly pragmas: no fsync per commit, FK order tolerated.
-        let sync_before: i64 = sqlx::query_scalar("PRAGMA synchronous")
-            .fetch_one(&mut *conn)
+            if !in_memory {
+                conn.close_on_drop();
+            }
+            let (query_only, ignore_checks, attachments, temp_objects, sync_before, fk_before) =
+                if in_memory {
+                    let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    let ignore_checks: i64 = sqlx::query_scalar("PRAGMA ignore_check_constraints")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    let attachments: Vec<String> =
+                        sqlx::query_scalar("SELECT name FROM pragma_database_list")
+                            .fetch_all(&mut *conn)
+                            .await?;
+                    let temp_objects: Vec<(String, String)> = sqlx::query_as(
+                        "SELECT type, name FROM sqlite_temp_schema WHERE type IN ('table','view','trigger') AND name NOT GLOB 'sqlite_*'",
+                    )
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    let sync_before: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    let fk_before: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    (
+                        query_only,
+                        ignore_checks,
+                        attachments,
+                        temp_objects,
+                        sync_before,
+                        fk_before,
+                    )
+                } else {
+                    (0, 0, Vec::new(), Vec::new(), 0, 0)
+                };
+
+            let mut report = RestoreReport::new(&file_path, reader.compressed());
+            let run = async {
+                sqlx::Executor::execute(
+                    &mut *conn,
+                    "PRAGMA synchronous = OFF; PRAGMA foreign_keys = OFF",
+                )
+                .await?;
+                sqldump::execute_dump(
+                    &mut reader,
+                    &mut conn,
+                    &mut report,
+                    &sqldump::ExecOpts {
+                        progress,
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+            .await;
+
+            if !in_memory {
+                let closed = conn.close().await;
+                run?;
+                closed?;
+                report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                return Ok(report);
+            }
+
+            let qo_off = sqlx::query("PRAGMA query_only = OFF")
+                .execute(&mut *conn)
+                .await;
+
+            // Raw BEGIN/SAVEPOINT statements are invisible to sqlx's
+            // transaction bookkeeping. End any unfinished transaction before
+            // changing pragmas, which SQLite disallows inside a transaction.
+            let rollback = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            let sync = sqlx::query(&format!("PRAGMA synchronous = {}", sync_before))
+                .execute(&mut *conn)
+                .await;
+            let fk = sqlx::query(&format!("PRAGMA foreign_keys = {}", fk_before))
+                .execute(&mut *conn)
+                .await;
+
+            let mut cleanup_err: Option<sqlx::Error> = None;
+            if let Ok(current_temps) = sqlx::query_as::<_, (String, String)>(
+                "SELECT type, name FROM sqlite_temp_schema WHERE type IN ('trigger','view','table') AND name NOT GLOB 'sqlite_*' ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 ELSE 2 END",
+            )
+            .fetch_all(&mut *conn)
             .await
-            .unwrap_or(2);
-        let fk_before: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
-            .fetch_one(&mut *conn)
-            .await
-            .unwrap_or(1);
-        let _ = sqlx::query("PRAGMA synchronous = OFF")
-            .execute(&mut *conn)
-            .await;
-        let _ = sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&mut *conn)
-            .await;
-
-        let mut report = RestoreReport::new(file_path, reader.compressed());
-        let run = sqldump::execute_dump(
-            &mut reader,
-            &mut conn,
-            &mut report,
-            &sqldump::ExecOpts {
-                progress,
-                ..Default::default()
-            },
-        )
-        .await;
-
-        let _ = sqlx::query(&format!("PRAGMA synchronous = {}", sync_before))
-            .execute(&mut *conn)
-            .await;
-        let _ = sqlx::query(&format!("PRAGMA foreign_keys = {}", fk_before))
-            .execute(&mut *conn)
-            .await;
-
-        run?;
-        report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Ok(report)
+            {
+                for (kind, name) in current_temps {
+                    if !temp_objects.iter().any(|(k, n)| k == &kind && n == &name) {
+                        let drop_sql = format!(
+                            "DROP {} IF EXISTS temp.{}",
+                            kind.to_ascii_uppercase(),
+                            qi(&name)
+                        );
+                        if let Err(e) = sqlx::query(&drop_sql).execute(&mut *conn).await {
+                            cleanup_err.get_or_insert(e);
+                        }
+                    }
+                }
+            }
+            match sqlx::query_scalar::<_, String>("SELECT name FROM pragma_database_list")
+                .fetch_all(&mut *conn)
+                .await
+            {
+                Ok(dbs) => {
+                    for db in dbs {
+                        if db != "temp" && !attachments.contains(&db) {
+                            if let Err(e) = sqlx::query(&format!("DETACH DATABASE {}", qi(&db)))
+                                .execute(&mut *conn)
+                                .await
+                            {
+                                cleanup_err.get_or_insert(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    cleanup_err.get_or_insert(e);
+                }
+            }
+            let ic = sqlx::query(&format!("PRAGMA ignore_check_constraints = {ignore_checks}"))
+                .execute(&mut *conn)
+                .await;
+            let qo = sqlx::query(&format!("PRAGMA query_only = {query_only}"))
+                .execute(&mut *conn)
+                .await;
+            run?;
+            qo_off?;
+            if let Err(e) = rollback {
+                if e.as_database_error()
+                    .is_none_or(|db| db.message() != "cannot rollback - no transaction is active")
+                {
+                    return Err(e.into());
+                }
+            }
+            sync?;
+            fk?;
+            if let Some(e) = cleanup_err {
+                return Err(e.into());
+            }
+            ic?;
+            qo?;
+            report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            Ok(report)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("SQL restore task failed: {}", e)))?
     }
 
     async fn backup_database(&self, dest_dir: &std::path::Path) -> AppResult<String> {

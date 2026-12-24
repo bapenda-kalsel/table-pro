@@ -105,10 +105,7 @@ fn postgres_dollar_quote_holds_semicolons() {
 fn nested_block_comment_postgres() {
     // PG nests comments: everything through the second `*/` is one comment,
     // kept attached to the following statement.
-    let s = stmts(
-        DumpDialect::Postgres,
-        "/* a /* b ; */ c ; */ SELECT 1;",
-    );
+    let s = stmts(DumpDialect::Postgres, "/* a /* b ; */ c ; */ SELECT 1;");
     assert_eq!(s.len(), 1);
     assert!(s[0].ends_with("SELECT 1"));
     // MySQL has no nesting: the first `*/` closes the comment, so `c`
@@ -129,7 +126,10 @@ fn mysql_version_comment_is_executable() {
 #[test]
 fn comment_only_and_empty_statements_skipped() {
     assert!(stmts(DumpDialect::Mysql, "-- just a comment\n").is_empty());
-    assert_eq!(stmts(DumpDialect::Mysql, ";; ; SELECT 1;;"), vec!["SELECT 1"]);
+    assert_eq!(
+        stmts(DumpDialect::Mysql, ";; ; SELECT 1;;"),
+        vec!["SELECT 1"]
+    );
 }
 
 #[test]
@@ -162,8 +162,7 @@ fn multi_member_gzip_reads_all_members() {
     let path = dir.path().join("dump.sql.gz");
     let mut blob = Vec::new();
     for sql in ["SELECT 1;", "SELECT 2;", "SELECT 3;"] {
-        let mut enc =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(sql.as_bytes()).unwrap();
         blob.extend_from_slice(&enc.finish().unwrap());
     }
@@ -181,10 +180,7 @@ fn multi_member_gzip_reads_all_members() {
 #[test]
 fn psql_meta_commands_skipped() {
     // Adminer pg dumps open with `\connect "db";` — a client directive.
-    let s = stmts(
-        DumpDialect::Postgres,
-        "\\connect \"sparta\";\nSELECT 1;",
-    );
+    let s = stmts(DumpDialect::Postgres, "\\connect \"sparta\";\nSELECT 1;");
     assert_eq!(s, vec!["SELECT 1"]);
 }
 
@@ -217,3 +213,126 @@ fn strip_pg_oids_removes_adminer_trailer() {
     assert!(s.contains("oids"));
 }
 
+#[test]
+fn postgres_escape_strings_and_dollars_in_identifiers() {
+    let dump = r"SELECT E'a\';b' AS x$tag$; SELECT $a_very_long_dollar_quote_that_exceeds_32_bytes$;$a_very_long_dollar_quote_that_exceeds_32_bytes$;";
+    let s = stmts(DumpDialect::Postgres, dump);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0], r"SELECT E'a\';b' AS x$tag$");
+    assert!(s[1].contains("$;$"));
+}
+
+#[test]
+fn postgres_copy_data_is_never_returned_as_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.sql");
+    std::fs::write(
+        &path,
+        "SELECT 1;\n/* outer /* inner */ comment */ COPY public.\"data\" (v) FROM /* note */ STDIN;\nSELECT 2;\n\\.\nSELECT 3;",
+    )
+    .unwrap();
+    let mut reader = StatementReader::open(&path, DumpDialect::Postgres).unwrap();
+    assert_eq!(reader.next_statement().unwrap().unwrap().sql, "SELECT 1");
+    let error = reader.next_statement().err().unwrap();
+    assert!(error.to_string().contains("COPY FROM STDIN"));
+    assert!(reader.next_statement().unwrap().is_none());
+}
+
+#[test]
+fn sqlite_trigger_body_and_quoted_identifiers() {
+    let dump = "﻿CREATE TEMP TRIGGER [tr;g] AFTER INSERT ON `ta;ble` BEGIN
+      SELECT CASE WHEN 1 THEN 'x;' ELSE 'y' END;
+      /* a comment */ SELECT 2; -- another comment
+      END; SELECT 3;";
+    let s = stmts(DumpDialect::Sqlite, dump);
+    assert_eq!(s.len(), 2);
+    assert!(s[0].starts_with("CREATE TEMP TRIGGER [tr;g]"));
+    assert!(s[0].ends_with("END"));
+    assert_eq!(s[1], "SELECT 3");
+}
+
+#[test]
+fn mysql_bom_and_executable_comment_semicolon() {
+    let s = stmts(
+        DumpDialect::Mysql,
+        "\u{feff}DELIMITER ;;\n/*!40101 SET @a=1; */;;\nDELIMITER ;\nSELECT 2;",
+    );
+    assert_eq!(s, vec!["/*!40101 SET @a=1; */", "SELECT 2"]);
+}
+
+#[test]
+fn strip_pg_oids_preserves_unicode_offsets() {
+    assert_eq!(
+        strip_pg_oids_clause("CREATE TABLE İ (i int) WITH (oids = false)"),
+        "CREATE TABLE İ (i int)"
+    );
+}
+
+#[test]
+fn psql_copy_directive_fails_before_reading_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.sql");
+    std::fs::write(&path, "\\copy t FROM stdin\nSELECT 1;\n\\.").unwrap();
+    let mut reader = StatementReader::open(&path, DumpDialect::Postgres).unwrap();
+    let error = reader.next_statement().err().unwrap();
+    assert!(error.to_string().contains("\\copy"));
+    assert!(reader.next_statement().unwrap().is_none());
+}
+
+#[test]
+fn mysql_executable_comment_ignores_comment_close_in_strings_and_line_comments() {
+    let dump = "DELIMITER ;;\n\
+                /*!50003 CREATE*/ /*!50017 DEFINER=`tp`@`%`*/ /*!50003 TRIGGER `trg_star` BEFORE INSERT ON `t` FOR EACH ROW BEGIN\n\
+                  -- don't close */ here\n\
+                  SET NEW.s = 'has */ inside';\n\
+                END */;;\n\
+                DELIMITER ;\n\
+                SELECT 1;";
+    let s = stmts(DumpDialect::Mysql, dump);
+    assert_eq!(s.len(), 2);
+    assert!(s[0].contains("'has */ inside'"));
+    assert!(s[0].ends_with("END */"));
+    assert_eq!(s[1], "SELECT 1");
+}
+
+#[test]
+fn postgres_begin_atomic_function_body_with_case_end() {
+    let dump = "BEGIN;\n\
+                CREATE FUNCTION public.item_count(x int) RETURNS bigint LANGUAGE sql\n\
+                BEGIN ATOMIC\n\
+                  SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END;\n\
+                  SELECT count(*) FROM public.items;\n\
+                END;\n\
+                COMMIT;\n\
+                SELECT 1;";
+    let s = stmts(DumpDialect::Postgres, dump);
+    assert_eq!(s.len(), 4);
+    assert_eq!(s[0], "BEGIN");
+    assert!(s[1].starts_with("CREATE FUNCTION public.item_count"));
+    assert!(s[1].contains("SELECT count(*) FROM public.items;"));
+    assert!(s[1].ends_with("END"));
+    assert_eq!(s[2], "COMMIT");
+    assert_eq!(s[3], "SELECT 1");
+}
+
+#[test]
+fn mysql_non_utf8_statement_mentions_hex_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raw_bin.sql");
+    std::fs::write(&path, b"INSERT INTO t VALUES (_binary '\xff\xfe');").unwrap();
+    let mut reader = StatementReader::open(&path, DumpDialect::Mysql).unwrap();
+    let err = reader.next_statement().err().unwrap().to_string();
+    assert!(err.contains("--hex-blob"), "{err}");
+}
+
+#[test]
+fn postgres_begin_atomic_is_only_special_in_a_routine_definition() {
+    let alias = "SELECT * FROM begin atomic;\nINSERT INTO t VALUES (1);\nSELECT 2;";
+    assert_eq!(stmts(DumpDialect::Postgres, alias).len(), 3);
+
+    let routines = "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC END;\n\
+                    CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql\n\
+                    BEGIN ATOMIC SELECT 1; END;\n\
+                    SELECT 2;";
+    assert_eq!(stmts(DumpDialect::Postgres, routines).len(), 3);
+}

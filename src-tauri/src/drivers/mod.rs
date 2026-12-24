@@ -1,8 +1,8 @@
 use crate::errors::AppResult;
 use crate::models::{
     DatabaseStats, ExplainResult, ExportResult, ForeignKeySpec, FullTableSchema,
-    GlobalSearchResult, QueryResultData, RestoreReport, StagedCommitPayload,
-    StagedDiffSummary, TableColumnMetadata, TableInfo,
+    GlobalSearchResult, QueryResultData, RestoreReport, StagedCommitPayload, StagedDiffSummary,
+    TableColumnMetadata, TableInfo,
 };
 use async_trait::async_trait;
 

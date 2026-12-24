@@ -19,7 +19,39 @@ use serde_json::Value;
 pub struct BoundStatement {
     pub sql: String,
     pub binds: Vec<Value>,
+    pub bind_columns: Vec<String>,
     pub preview: String,
+    pub expects_existing_row: bool,
+    /// Pre-DML existence query (`SELECT 1 FROM ... WHERE pk = ...`) used inside
+    /// the transaction so trigger-suppressed 0-row DML is distinguished from a
+    /// missing/deleted target row.
+    pub exists_sql: Option<String>,
+    /// Index in `binds` where primary-key bind values begin.
+    pub exists_binds_start: usize,
+}
+
+impl BoundStatement {
+    pub fn pk_binds(&self) -> &[Value] {
+        &self.binds[self.exists_binds_start..]
+    }
+
+    pub fn check_existing_row(&self, exists: bool) -> AppResult<()> {
+        if self.expects_existing_row && !exists {
+            return Err(AppError::validation(
+                "Expected one affected row, got 0. Refresh the table and restage changes.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check_rows_affected(&self, rows: u64) -> AppResult<()> {
+        if self.expects_existing_row && rows > 1 {
+            return Err(AppError::validation(format!(
+                "Expected one affected row, got {rows}. Refresh the table and restage changes."
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn err(msg: impl Into<String>) -> AppError {
@@ -58,6 +90,26 @@ pub fn build_staged_plan(
     pk_columns: &[String],
     all_columns: &[String],
 ) -> AppResult<Vec<BoundStatement>> {
+    build_staged_plan_with(
+        dialect,
+        payload,
+        pk_columns,
+        all_columns,
+        &dialect.qi(&payload.table_name),
+        |index, _| params.ph(index),
+        |_, _| false,
+    )
+}
+
+pub fn build_staged_plan_with(
+    dialect: Dialect,
+    payload: &StagedCommitPayload,
+    pk_columns: &[String],
+    all_columns: &[String],
+    table: &str,
+    placeholder: impl Fn(usize, &str) -> String,
+    accepts_nested: impl Fn(&str, &Value) -> bool,
+) -> AppResult<Vec<BoundStatement>> {
     if all_columns.is_empty() {
         return Err(AppError::not_found(format!(
             "Table '{}' not found",
@@ -67,7 +119,6 @@ pub fn build_staged_plan(
 
     let all_set = sorted(all_columns);
     let real_pk = sorted(pk_columns);
-    let table = dialect.qi(&payload.table_name);
     let needs_pk = !payload.updates.is_empty() || !payload.deletes.is_empty();
 
     if needs_pk {
@@ -86,11 +137,7 @@ pub fn build_staged_plan(
         }
     }
 
-    let mut param_idx = 0usize;
-    let mut ph = move || {
-        param_idx += 1;
-        params.ph(param_idx)
-    };
+    let is_valid = |column: &str, value: &Value| is_scalar(value) || accepts_nested(column, value);
 
     let mut out = Vec::new();
 
@@ -106,10 +153,18 @@ pub fn build_staged_plan(
             .collect();
 
         if pairs.is_empty() {
+            let sql = match dialect {
+                Dialect::Ansi => format!("INSERT INTO {} DEFAULT VALUES", table),
+                Dialect::Backtick => format!("INSERT INTO {} () VALUES ()", table),
+            };
             out.push(BoundStatement {
-                sql: format!("INSERT INTO {} DEFAULT VALUES", table),
+                preview: format!("{};", sql),
+                sql,
                 binds: vec![],
-                preview: format!("INSERT INTO {} DEFAULT VALUES;", table),
+                bind_columns: vec![],
+                expects_existing_row: false,
+                exists_sql: None,
+                exists_binds_start: 0,
             });
             continue;
         }
@@ -121,7 +176,7 @@ pub fn build_staged_plan(
                     k, payload.table_name
                 )));
             }
-            if !is_scalar(v) {
+            if !is_valid(k, v) {
                 return Err(err(format!(
                     "Unsupported value for column '{}' (nested values are not allowed)",
                     k
@@ -130,7 +185,11 @@ pub fn build_staged_plan(
         }
 
         let cols: Vec<String> = pairs.iter().map(|(k, _)| dialect.qi(k)).collect();
-        let placeholders: Vec<String> = pairs.iter().map(|_| ph()).collect();
+        let placeholders: Vec<String> = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| placeholder(i + 1, k))
+            .collect();
         let literal_vals: Vec<String> = pairs.iter().map(|(_, v)| sql_literal(v)).collect();
 
         out.push(BoundStatement {
@@ -140,7 +199,11 @@ pub fn build_staged_plan(
                 cols.join(", "),
                 placeholders.join(", ")
             ),
+            expects_existing_row: false,
+            exists_sql: None,
+            exists_binds_start: 0,
             binds: pairs.iter().map(|(_, v)| (*v).clone()).collect(),
+            bind_columns: pairs.iter().map(|(k, _)| (*k).clone()).collect(),
             preview: format!(
                 "INSERT INTO {} ({}) VALUES ({});",
                 table,
@@ -172,7 +235,7 @@ pub fn build_staged_plan(
             if v.is_null() {
                 return Err(err(format!("Primary-key column '{}' cannot be NULL", k)));
             }
-            if !is_scalar(v) {
+            if !is_valid(k, v) {
                 return Err(err(format!("Unsupported primary-key value for '{}'", k)));
             }
         }
@@ -186,7 +249,7 @@ pub fn build_staged_plan(
                     k, payload.table_name
                 )));
             }
-            if !is_scalar(v) {
+            if !is_valid(k, v) {
                 return Err(err(format!("Unsupported value for column '{}'", k)));
             }
         }
@@ -196,11 +259,19 @@ pub fn build_staged_plan(
         field_keys.sort();
         let set_clauses: Vec<String> = field_keys
             .iter()
-            .map(|k| format!("{} = {}", dialect.qi(k), ph()))
+            .enumerate()
+            .map(|(i, k)| format!("{} = {}", dialect.qi(k), placeholder(i + 1, k)))
             .collect();
         let where_clauses: Vec<String> = real_pk
             .iter()
-            .map(|k| format!("{} = {}", dialect.qi(k), ph()))
+            .enumerate()
+            .map(|(i, k)| {
+                format!(
+                    "{} = {}",
+                    dialect.qi(k),
+                    placeholder(field_keys.len() + i + 1, k)
+                )
+            })
             .collect();
 
         let mut binds: Vec<Value> = Vec::new();
@@ -220,6 +291,13 @@ pub fn build_staged_plan(
             .map(|k| format!("{} = {}", dialect.qi(k), sql_literal(&pk_obj[k])))
             .collect();
 
+        let exists_where: Vec<String> = real_pk
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{} = {}", dialect.qi(k), placeholder(i + 1, k)))
+            .collect();
+        let exists_binds_start = field_keys.len();
+
         out.push(BoundStatement {
             sql: format!(
                 "UPDATE {} SET {} WHERE {}",
@@ -227,7 +305,18 @@ pub fn build_staged_plan(
                 set_clauses.join(", "),
                 where_clauses.join(" AND ")
             ),
+            expects_existing_row: true,
+            exists_sql: Some(format!(
+                "SELECT 1 FROM {} WHERE {}",
+                table,
+                exists_where.join(" AND ")
+            )),
+            exists_binds_start,
             binds,
+            bind_columns: field_keys
+                .into_iter()
+                .chain(real_pk.iter().cloned())
+                .collect(),
             preview: format!(
                 "UPDATE {} SET {} WHERE {};",
                 table,
@@ -254,27 +343,29 @@ pub fn build_staged_plan(
             if v.is_null() {
                 return Err(err(format!("Primary-key column '{}' cannot be NULL", k)));
             }
-            if !is_scalar(v) {
+            if !is_valid(k, v) {
                 return Err(err(format!("Unsupported primary-key value for '{}'", k)));
             }
         }
 
         let where_clauses: Vec<String> = real_pk
             .iter()
-            .map(|k| format!("{} = {}", dialect.qi(k), ph()))
+            .enumerate()
+            .map(|(i, k)| format!("{} = {}", dialect.qi(k), placeholder(i + 1, k)))
             .collect();
         let preview_where: Vec<String> = real_pk
             .iter()
             .map(|k| format!("{} = {}", dialect.qi(k), sql_literal(&pk_obj[k])))
             .collect();
 
+        let where_sql = where_clauses.join(" AND ");
         out.push(BoundStatement {
-            sql: format!(
-                "DELETE FROM {} WHERE {}",
-                table,
-                where_clauses.join(" AND ")
-            ),
+            sql: format!("DELETE FROM {} WHERE {}", table, where_sql),
+            expects_existing_row: true,
+            exists_sql: Some(format!("SELECT 1 FROM {} WHERE {}", table, where_sql)),
+            exists_binds_start: 0,
             binds: real_pk.iter().map(|k| pk_obj[k].clone()).collect(),
+            bind_columns: real_pk.clone(),
             preview: format!(
                 "DELETE FROM {} WHERE {};",
                 table,

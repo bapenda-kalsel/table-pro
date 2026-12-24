@@ -102,6 +102,7 @@ pub async fn connect_database(
 #[tauri::command]
 pub async fn disconnect_database(id: String, state: State<'_, AppState>) -> AppResult<()> {
     let meta = state.connections.session_meta(&id).await;
+    let start = Instant::now();
     let result = state.connections.disconnect(&id).await;
     state
         .audit
@@ -110,7 +111,7 @@ pub async fn disconnect_database(id: String, state: State<'_, AppState>) -> AppR
             meta.as_ref().map(|m| m.0.clone()),
             meta.as_ref().map(|m| m.1.clone()),
             "DISCONNECT DATABASE".to_string(),
-            0.0,
+            start.elapsed().as_secs_f64() * 1000.0,
             result.is_err(),
             result.as_ref().err().map(|e| e.message()),
             None,

@@ -64,6 +64,7 @@ pub async fn export_table(
     state: State<'_, AppState>,
 ) -> AppResult<ExportResult> {
     let guard = state.connections.acquire(&connection_id).await?;
+    crate::services::security::check_filter(filter.as_deref(), &guard.conn.driver_type)?;
     let dest = vault::get_exports_dir();
     state
         .audit
