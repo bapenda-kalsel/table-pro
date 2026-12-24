@@ -9,6 +9,10 @@
   },
   "homepage": "https://github.com/bapenda-kalsel/table-pro",
   "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": "^22.12.0 || >=24"
+  },
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
