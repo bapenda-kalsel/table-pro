@@ -1,24 +1,50 @@
 <script lang="ts">
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
   import { api } from '$lib/api';
-  import type { ExplainResult, ExplainStep, QueryResultData } from '$lib/types';
-  import { Play, Download, Clock, CheckCircle2, Network, AlertTriangle, ShieldAlert, BookMarked, Trash2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Sparkles, Settings, X } from 'lucide-svelte';
-  import { firstVerb, rowsToCsv } from '$lib/utils/sql';
-  import { withProdGuard } from '$lib/api/approval';
+  import type { DatabaseDriverType, ExplainResult, ExplainStep, QueryResultData, WorkspaceTab } from '$lib/types';
+  import {
+    Play,
+    Download,
+    Clock,
+    CheckCircle2,
+    Network,
+    AlertTriangle,
+    ShieldAlert,
+    BookMarked,
+    Trash2,
+    ChevronLeft,
+    ChevronRight,
+    ChevronsLeft,
+    ChevronsRight,
+    Sparkles,
+    Settings,
+    X,
+  } from 'lucide-svelte';
+  import { containsDdlStatement, isWriteStatement, rowsToCsv } from '$lib/utils/sql';
+  import { formatCellForDisplay } from '$lib/utils/cellValue';
+  import { isApprovalCancelled, withProdGuard } from '$lib/api/approval';
+  import { apiErrorMessage } from '$lib/api/errors';
   import { t } from '$lib/i18n/i18n.svelte';
   import { onMount } from 'svelte';
   import { EditorView, basicSetup } from 'codemirror';
-  import { sql } from '@codemirror/lang-sql';
+  import { Compartment, Prec } from '@codemirror/state';
+  import { sql, SQLite, MySQL, PostgreSQL } from '@codemirror/lang-sql';
   import { oneDark } from '@codemirror/theme-one-dark';
   import { theme } from '$lib/stores/theme.svelte';
   import { keymap } from '@codemirror/view';
-
-  import type { WorkspaceTab } from '$lib/types';
 
   let { tab }: { tab: WorkspaceTab } = $props();
 
   let editorContainer: HTMLDivElement;
   let editorView: EditorView | null = null;
+  const themeCompartment = new Compartment();
+  const sqlCompartment = new Compartment();
+
+  let destroyed = false;
+  let execSeq = 0;
+  let aiSeq = 0;
+
   let isExecuting = $state(false);
   let isExplaining = $state(false);
   let result = $state<QueryResultData | null>(null);
@@ -31,19 +57,41 @@
   let aiResult = $state<string | null>(null);
   let aiError = $state<string | null>(null);
 
+  function cmDialect(driver?: DatabaseDriverType) {
+    if (driver === 'mysql') return MySQL;
+    if (driver === 'postgres') return PostgreSQL;
+    return SQLite;
+  }
+
+  /** SQL completion schema: { tableName: [col1, col2, ...] } */
+  function completionSchema(): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    for (const [tbl, cols] of Object.entries(workspace.schemaCache)) {
+      out[tbl] = cols.map((c) => c.name);
+    }
+    return out;
+  }
+
   async function generateWithAi() {
     const connId = workspace.activeConnection?.id;
-    if (!connId || !aiPrompt.trim() || aiBusy) return;
+    const prompt = aiPrompt.trim();
+    if (!connId || !prompt || aiBusy) return;
+    const seq = ++aiSeq;
+    const epoch = workspace.sessionEpoch;
     aiBusy = true;
     aiError = null;
     try {
-      const res = await api.aiGenerate(connId, aiPrompt.trim(), getExecutableText());
+      const res = await api.aiGenerate(connId, prompt, getExecutableText());
+      if (destroyed || seq !== aiSeq || epoch !== workspace.sessionEpoch) return;
       aiResult = res.sql;
-    } catch (err: any) {
-      aiError = String(err);
+    } catch (err: unknown) {
+      if (destroyed || seq !== aiSeq || epoch !== workspace.sessionEpoch) return;
+      aiError = apiErrorMessage(err);
       aiResult = null;
     } finally {
-      aiBusy = false;
+      if (!destroyed && seq === aiSeq) {
+        aiBusy = false;
+      }
     }
   }
 
@@ -83,12 +131,12 @@
   let isSnippetOpen = $state(false);
   let snippetName = $state('');
 
-  function insertSnippet(sql: string) {
+  function insertSnippet(snippetSql: string) {
     if (!editorView) return;
     const sel = editorView.state.selection.main;
     editorView.dispatch({
-      changes: { from: sel.from, to: sel.to, insert: sql },
-      selection: { anchor: sel.from + sql.length },
+      changes: { from: sel.from, to: sel.to, insert: snippetSql },
+      selection: { anchor: sel.from + snippetSql.length },
       scrollIntoView: true,
     });
     editorView.focus();
@@ -101,33 +149,33 @@
     snippetName = '';
   }
 
-  /** SQL completion schema: { tableName: [col1, col2, ...] } */
-  function completionSchema(): Record<string, string[]> {
-    const out: Record<string, string[]> = {};
-    for (const [t, cols] of Object.entries(workspace.schemaCache)) {
-      out[t] = cols.map((c) => c.name);
-    }
-    return out;
-  }
-
   onMount(() => {
-    const runKeymap = keymap.of([
-      {
-        key: 'Mod-Enter',
-        run: () => {
-          runCurrentQuery();
-          return true;
+    // Highest precedence so Mod-Enter executes the query instead of basicSetup's insertBlankLine.
+    const runKeymap = Prec.highest(
+      keymap.of([
+        {
+          key: 'Mod-Enter',
+          run: () => {
+            runCurrentQuery();
+            return true;
+          },
         },
-      },
-    ]);
+      ]),
+    );
 
     editorView = new EditorView({
       doc: tab.queryText ?? '',
       extensions: [
-        basicSetup,
-        sql({ schema: completionSchema(), upperCaseKeywords: true }),
-        ...(theme.current === 'dark' ? [oneDark] : []),
         runKeymap,
+        basicSetup,
+        sqlCompartment.of(
+          sql({
+            dialect: cmDialect(workspace.activeConnection?.driver),
+            schema: completionSchema(),
+            upperCaseKeywords: true,
+          }),
+        ),
+        themeCompartment.of(theme.current === 'dark' ? oneDark : []),
         // Keep the draft in tab state so workspace-level unsaved-work
         // checks (switch/disconnect/close) see edits made here.
         EditorView.updateListener.of((u) => {
@@ -140,8 +188,35 @@
     });
 
     return () => {
+      destroyed = true;
+      execSeq++;
+      aiSeq++;
       editorView?.destroy();
+      editorView = null;
     };
+  });
+
+  // Live-update CodeMirror theme when user toggles dark/light mode.
+  $effect(() => {
+    const isDark = theme.current === 'dark';
+    editorView?.dispatch({
+      effects: themeCompartment.reconfigure(isDark ? oneDark : []),
+    });
+  });
+
+  // Live-update SQL dialect & autocomplete schema when schemaCache or driver changes.
+  $effect(() => {
+    const driver = workspace.activeConnection?.driver;
+    const schema = completionSchema();
+    editorView?.dispatch({
+      effects: sqlCompartment.reconfigure(
+        sql({
+          dialect: cmDialect(driver),
+          schema,
+          upperCaseKeywords: true,
+        }),
+      ),
+    });
   });
 
   /** Text to execute: current selection if any, otherwise the whole doc. */
@@ -153,73 +228,110 @@
   }
 
   async function runCurrentQuery() {
-    if (!editorView || !workspace.activeConnection) return;
+    const conn = workspace.activeConnection;
+    if (!editorView || !conn || isExecuting) return;
     const text = getExecutableText();
     if (!text.trim()) return;
+
+    const connId = conn.id;
+    const dialect = conn.driver;
+    const seq = ++execSeq;
+    const epoch = workspace.sessionEpoch;
 
     // Production writes are confirmed through the backend challenge — the
     // server analyzes the whole batch and issues a one-shot approval token
     // bound to this exact statement.
+    let succeeded = false;
     isExecuting = true;
     errorMsg = null;
     plan = null;
     try {
-      result = await withProdGuard((tok) =>
-        api.executeQuery(workspace.activeConnection!.id, text, tok)
-      );
+      const res = await withProdGuard((tok) => api.executeQuery(connId, text, tok));
+      succeeded = true;
+      if (destroyed || seq !== execSeq || epoch !== workspace.sessionEpoch) return;
+      result = res;
       page = 1;
-      await workspace.refreshLogs();
-      await workspace.refreshTables();
-      // Schema may have changed (DDL) — refresh the autocomplete cache.
-      if (['CREATE', 'DROP', 'ALTER'].includes(firstVerb(text))) {
-        await workspace.refreshSchemaCache();
+      if (isWriteStatement(text, dialect)) {
+        workspace.bumpTableDataVersion();
       }
-    } catch (err: any) {
-      errorMsg = String(err);
-      await workspace.refreshLogs();
+    } catch (err: unknown) {
+      if (isApprovalCancelled(err)) return;
+      if (destroyed || seq !== execSeq || epoch !== workspace.sessionEpoch) return;
+      errorMsg = apiErrorMessage(err);
+      await workspace.refreshLogs().catch(() => {});
     } finally {
-      isExecuting = false;
+      if (!destroyed && seq === execSeq) {
+        isExecuting = false;
+      }
+    }
+
+    if (succeeded && epoch === workspace.sessionEpoch) {
+      await workspace.refreshAfterMutation({
+        logs: true,
+        tables: true,
+        schema: containsDdlStatement(text, dialect),
+      });
     }
   }
 
   async function explainCurrentQuery() {
-    if (!editorView || !workspace.activeConnection) return;
+    const connId = workspace.activeConnection?.id;
+    if (!editorView || !connId || isExplaining) return;
     const text = getExecutableText();
     if (!text.trim()) return;
 
+    const seq = ++execSeq;
+    const epoch = workspace.sessionEpoch;
+    let succeeded = false;
     isExplaining = true;
     errorMsg = null;
     try {
-      plan = await api.explainQuery(workspace.activeConnection.id, text);
+      const res = await api.explainQuery(connId, text);
+      succeeded = true;
+      if (destroyed || seq !== execSeq || epoch !== workspace.sessionEpoch) return;
+      plan = res;
       result = null;
-      await workspace.refreshLogs();
-    } catch (err: any) {
-      errorMsg = String(err);
+    } catch (err: unknown) {
+      if (destroyed || seq !== execSeq || epoch !== workspace.sessionEpoch) return;
+      errorMsg = apiErrorMessage(err);
       plan = null;
     } finally {
-      isExplaining = false;
+      if (!destroyed && seq === execSeq) {
+        isExplaining = false;
+      }
+    }
+
+    if (succeeded && epoch === workspace.sessionEpoch) {
+      await workspace.refreshAfterMutation({ logs: true });
     }
   }
 
   function exportCsv() {
     if (!result) return;
-    const csvContent = 'data:text/csv;charset=utf-8,' + encodeURIComponent(rowsToCsv(result.columns, result.rows));
+    const csv = rowsToCsv(result.columns, result.rows);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', csvContent);
+    link.setAttribute('href', url);
     link.setAttribute('download', 'query_result.csv');
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  const planSeverity = $derived(
-    plan
-      ? plan.has_full_scan
-        ? 'warn'
-        : 'ok'
-      : 'ok'
-  );
+  const planSeverity = $derived(plan ? (plan.has_full_scan ? 'warn' : 'ok') : 'ok');
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (isSnippetOpen && !confirmDialog.current && !workspace.hasOpenModal && !e.defaultPrevented && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      isSnippetOpen = false;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeyDown} onclick={() => (isSnippetOpen = false)} />
 
 {#snippet planNode(step: ExplainStep, depth: number)}
   <div class="flex items-start gap-2 py-0.5" style={`padding-left: ${depth * 16}px`}>
@@ -248,7 +360,7 @@
       <button
         class="flex items-center gap-1.5 px-3 py-1 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-all disabled:opacity-50"
         onclick={runCurrentQuery}
-        disabled={isExecuting}
+        disabled={isExecuting || !workspace.activeConnection}
         title={t('editor.run_hint')}
       >
         <Play class="w-3.5 h-3.5 fill-current" />
@@ -259,7 +371,7 @@
       <button
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-elevated hover:bg-hover text-fg transition-colors border border-edge disabled:opacity-50"
         onclick={explainCurrentQuery}
-        disabled={isExplaining}
+        disabled={isExplaining || !workspace.activeConnection}
         title={t('editor.explain_hint')}
       >
         <Network class="w-3.5 h-3.5 text-muted" />
@@ -270,14 +382,23 @@
       <div class="relative">
         <button
           class="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-elevated hover:bg-hover text-fg transition-colors border border-edge"
-          onclick={() => (isSnippetOpen = !isSnippetOpen)}
+          onclick={(e) => {
+            e.stopPropagation();
+            isSnippetOpen = !isSnippetOpen;
+          }}
           title={t('editor.snippets_hint')}
         >
           <BookMarked class="w-3.5 h-3.5 text-muted" />
           <span>{t('editor.snippets')}</span>
         </button>
         {#if isSnippetOpen}
-          <div class="absolute left-0 top-8 w-80 rounded-lg border border-edge bg-elevated shadow-2xl z-40 overflow-hidden">
+          <div
+            class="absolute left-0 top-8 w-80 rounded-lg border border-edge bg-elevated shadow-2xl z-40 overflow-hidden"
+            role="menu"
+            tabindex="-1"
+            onclick={(e) => e.stopPropagation()}
+            onkeydown={(e) => e.key === 'Escape' && (isSnippetOpen = false)}
+          >
             <div class="max-h-56 overflow-y-auto p-1.5 space-y-0.5">
               {#if workspace.snippets.length === 0}
                 <div class="p-3 text-faint text-[11px]">{t('editor.no_snippets')}</div>
@@ -298,6 +419,7 @@
                       class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-err-bg text-faint hover:text-err shrink-0"
                       onclick={(e) => { e.stopPropagation(); workspace.deleteSnippet(snip.id); }}
                       title={t('editor.snippet_delete_hint')}
+                      aria-label={t('editor.snippet_delete_hint')}
                     >
                       <Trash2 class="w-3 h-3" />
                     </button>
@@ -383,6 +505,7 @@
       class="p-1 rounded hover:bg-hover text-faint hover:text-fg transition-colors"
       onclick={() => (workspace.isAiSettingsOpen = true)}
       title={t('ai.settings_hint')}
+      aria-label={t('ai.settings_hint')}
     >
       <Settings class="w-3.5 h-3.5" />
     </button>
@@ -406,7 +529,12 @@
           >{t('ai.replace')}</button>
           <span class="flex-1"></span>
           <span class="text-[10px] text-faint">{t('ai.run_hint')}</span>
-          <button class="p-0.5 text-faint hover:text-fg" onclick={() => (aiResult = null)} title={t('ai.dismiss')}>
+          <button
+            class="p-0.5 text-faint hover:text-fg"
+            onclick={() => (aiResult = null)}
+            title={t('ai.dismiss')}
+            aria-label={t('ai.dismiss')}
+          >
             <X class="w-3 h-3" />
           </button>
         </div>
@@ -523,10 +651,10 @@
               <td class="px-2 py-1.5 border-r border-edge text-center text-faint text-[10px]">{(currentPage - 1) * pageSize + idx + 1}</td>
               {#each row as cell}
                 <td class="px-3 py-1.5 border-r border-edge text-fg2 truncate max-w-xs select-text">
-                  {#if cell === null}
+                  {#if cell === null || cell === undefined}
                     <span class="text-faint">NULL</span>
                   {:else}
-                    {cell}
+                    {formatCellForDisplay(cell)}
                   {/if}
                 </td>
               {/each}
@@ -554,6 +682,7 @@
         <select
           class="bg-app border border-edge rounded px-1.5 py-0.5 text-fg2 focus:outline-none focus:border-accent"
           title={t('grid.rows_per_page')}
+          aria-label={t('grid.rows_per_page')}
           value={pageSize}
           onchange={(e) => setPageSize(Number((e.target as HTMLSelectElement).value))}
         >
@@ -567,6 +696,7 @@
           disabled={currentPage <= 1 || isExecuting}
           onclick={() => goToPage(1)}
           title={t('grid.first_page')}
+          aria-label={t('grid.first_page')}
         >
           <ChevronsLeft class="w-3.5 h-3.5" />
         </button>
@@ -575,6 +705,7 @@
           disabled={currentPage <= 1 || isExecuting}
           onclick={() => goToPage(currentPage - 1)}
           title={t('grid.prev_page')}
+          aria-label={t('grid.prev_page')}
         >
           <ChevronLeft class="w-3.5 h-3.5" />
         </button>
@@ -584,6 +715,7 @@
           disabled={currentPage >= totalPages || isExecuting}
           onclick={() => goToPage(currentPage + 1)}
           title={t('grid.next_page')}
+          aria-label={t('grid.next_page')}
         >
           <ChevronRight class="w-3.5 h-3.5" />
         </button>
@@ -592,6 +724,7 @@
           disabled={currentPage >= totalPages || isExecuting}
           onclick={() => goToPage(totalPages)}
           title={t('grid.last_page')}
+          aria-label={t('grid.last_page')}
         >
           <ChevronsRight class="w-3.5 h-3.5" />
         </button>

@@ -1,8 +1,11 @@
 <script lang="ts">
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
   import { api } from '$lib/api';
-  import { withProdGuard } from '$lib/api/approval';
+  import { isApprovalCancelled, withProdGuard } from '$lib/api/approval';
+  import { apiErrorMessage } from '$lib/api/errors';
   import { buildCreateTableSql, SQLITE_TYPES, type ColumnDef } from '$lib/utils/sql';
+  import { focusOnMount } from '$lib/utils/actions';
   import { Table2, Plus, Trash2, X, AlertCircle, Play } from 'lucide-svelte';
   import { t } from '$lib/i18n/i18n.svelte';
 
@@ -14,11 +17,19 @@
   let execError = $state<string | null>(null);
   let isCreating = $state(false);
 
+  $effect(() => {
+    if (workspace.isCreateTableModalOpen) {
+      execError = null;
+    }
+  });
+
+  let dialect = $derived(workspace.activeConnection?.driver ?? 'sqlite');
+
   let preview = $derived.by(() => {
     try {
-      return { sql: buildCreateTableSql(tableName, columns), error: null };
-    } catch (err: any) {
-      return { sql: '', error: String(err?.message ?? err) };
+      return { sql: buildCreateTableSql(tableName, columns, dialect), error: null };
+    } catch (err: unknown) {
+      return { sql: '', error: apiErrorMessage(err) };
     }
   });
 
@@ -38,30 +49,61 @@
     columns.splice(i, 1);
   }
 
+  function close() {
+    if (isCreating) return;
+    workspace.isCreateTableModalOpen = false;
+    execError = null;
+  }
+
   async function createTable() {
-    if (!workspace.activeConnection || preview.error || !preview.sql) return;
+    const connId = workspace.activeConnection?.id;
+    const sqlText = preview.sql;
+    const createdName = tableName.trim();
+    if (!connId || preview.error || !sqlText || isCreating) return;
+
+    const epoch = workspace.sessionEpoch;
+    let created = false;
     isCreating = true;
     execError = null;
     try {
-      await withProdGuard((tok) =>
-        api.executeQuery(workspace.activeConnection!.id, preview.sql, tok)
-      );
-      await workspace.refreshTables();
-      await workspace.refreshSchemaCache();
-      await workspace.refreshLogs();
+      await withProdGuard((tok) => api.executeQuery(connId, sqlText, tok));
+      created = true;
+      if (epoch !== workspace.sessionEpoch) return;
       workspace.isCreateTableModalOpen = false;
-      workspace.openStructureTab(tableName);
-    } catch (err: any) {
-      execError = String(err);
+      workspace.openStructureTab(createdName);
+    } catch (err: unknown) {
+      if (isApprovalCancelled(err)) return;
+      if (epoch === workspace.sessionEpoch) {
+        execError = apiErrorMessage(err);
+      }
     } finally {
       isCreating = false;
+    }
+
+    if (created && epoch === workspace.sessionEpoch) {
+      await workspace.refreshAfterMutation({ tables: true, schema: true, logs: true });
+    }
+  }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (workspace.isCreateTableModalOpen && !confirmDialog.current && !e.defaultPrevented && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
     }
   }
 </script>
 
+<svelte:window onkeydown={handleKeyDown} />
+
 {#if workspace.isCreateTableModalOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-    <div class="w-[820px] max-h-[88vh] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none">
+    <div
+      class="w-[820px] max-h-[88vh] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('ct.title')}
+    >
       <!-- Header -->
       <div class="p-4 border-b border-edge flex items-center justify-between bg-subtle">
         <div class="flex items-center gap-2.5">
@@ -73,7 +115,12 @@
             <p class="text-muted text-[11px]">{t('ct.subtitle')}</p>
           </div>
         </div>
-        <button class="p-1 rounded hover:bg-hover text-muted hover:text-fg" onclick={() => (workspace.isCreateTableModalOpen = false)}>
+        <button
+          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={isCreating}
+          aria-label={t('common.close')}
+        >
           <X class="w-4 h-4" />
         </button>
       </div>
@@ -86,6 +133,7 @@
             id="ct-table-name"
             type="text"
             bind:value={tableName}
+            use:focusOnMount
             class="w-72 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px]"
           />
         </div>
@@ -118,25 +166,26 @@
                   </td>
                   <td class="px-2 py-1">
                     <select bind:value={c.dataType} class="w-full bg-input border border-edge rounded px-1 py-0.5 text-fg focus:outline-none text-[10px]">
-                      {#each SQLITE_TYPES as t}
-                        <option value={t}>{t}</option>
+                      {#each SQLITE_TYPES as colType}
+                        <option value={colType}>{colType}</option>
                       {/each}
                     </select>
                   </td>
                   <td class="px-2 py-1 text-center">
-                    <input type="checkbox" bind:checked={c.isPrimaryKey} class="rounded bg-elevated border-strong accent-accent" />
+                    <input type="checkbox" bind:checked={c.isPrimaryKey} aria-label={t('ct.pk_hint')} class="rounded bg-elevated border-strong accent-accent" />
                   </td>
                   <td class="px-2 py-1 text-center">
-                    <input type="checkbox" bind:checked={c.isNotNull} class="rounded bg-elevated border-strong accent-accent" />
+                    <input type="checkbox" bind:checked={c.isNotNull} aria-label={t('ct.nn_hint')} class="rounded bg-elevated border-strong accent-accent" />
                   </td>
                   <td class="px-2 py-1 text-center">
-                    <input type="checkbox" bind:checked={c.isUnique} class="rounded bg-elevated border-strong accent-accent" />
+                    <input type="checkbox" bind:checked={c.isUnique} aria-label={t('ct.uq_hint')} class="rounded bg-elevated border-strong accent-accent" />
                   </td>
                   <td class="px-2 py-1 text-center">
                     <input
                       type="checkbox"
                       bind:checked={c.autoIncrement}
                       disabled={!c.isPrimaryKey || c.dataType !== 'INTEGER'}
+                      aria-label={t('ct.ai_hint')}
                       class="rounded bg-elevated border-strong accent-accent disabled:opacity-30"
                     />
                   </td>
@@ -153,6 +202,7 @@
                       class="p-0.5 rounded hover:bg-err-bg text-faint hover:text-err"
                       onclick={() => removeColumn(i)}
                       title={t('ct.remove')}
+                      aria-label={t('ct.remove')}
                     >
                       <Trash2 class="w-3 h-3" />
                     </button>
@@ -192,7 +242,11 @@
 
       <!-- Footer -->
       <div class="p-3 border-t border-edge bg-subtle flex justify-end gap-2">
-        <button class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg" onclick={() => (workspace.isCreateTableModalOpen = false)}>
+        <button
+          class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={isCreating}
+        >
           {t('common.cancel')}
         </button>
         <button

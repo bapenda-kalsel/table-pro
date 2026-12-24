@@ -1,7 +1,11 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
   import { api } from '$lib/api';
-  import { withProdGuard } from '$lib/api/approval';
+  import { isApprovalCancelled, withProdGuard } from '$lib/api/approval';
+  import { apiErrorMessage } from '$lib/api/errors';
   import type { FullTableSchema } from '$lib/types';
   import { Network, RefreshCw, ZoomIn, ZoomOut, Maximize, KeyRound, Link, Table, Eye, Link2, X, AlertTriangle, Check } from 'lucide-svelte';
   import { t } from '$lib/i18n/i18n.svelte';
@@ -28,6 +32,20 @@
   let fkBusy = $state(false);
   let fkError = $state<string | null>(null);
   let fkToast = $state<string | null>(null);
+  let fkToastTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadSeq = 0;
+
+  onDestroy(() => {
+    loadSeq++;
+    if (fkToastTimer !== null) clearTimeout(fkToastTimer);
+  });
+
+  $effect(() => {
+    if (fkTarget && linkSource) {
+      workspace.openLocalModal('erd-fk-modal');
+      return () => workspace.closeLocalModal('erd-fk-modal');
+    }
+  });
 
   function toggleLinkMode() {
     linkMode = !linkMode;
@@ -68,6 +86,7 @@
           fkTarget.column,
           fkOnDelete,
           fkOnUpdate,
+          workspace.activeConnection?.driver ?? 'sqlite',
         )
       : '',
   );
@@ -76,7 +95,9 @@
     const src = linkSource;
     const tgt = fkTarget;
     const connId = workspace.activeConnection?.id;
-    if (!src || !tgt || !connId) return;
+    if (!src || !tgt || !connId || fkBusy) return;
+    const epoch = workspace.sessionEpoch;
+    let created = false;
     fkBusy = true;
     fkError = null;
     try {
@@ -93,15 +114,31 @@
           confirmToken: tok,
         })
       );
+      created = true;
+      if (epoch !== workspace.sessionEpoch) return;
       fkToast = msg;
-      setTimeout(() => (fkToast = null), 8000);
+      if (fkToastTimer !== null) clearTimeout(fkToastTimer);
+      fkToastTimer = setTimeout(() => {
+        fkToast = null;
+        fkToastTimer = null;
+      }, 8000);
       cancelLink();
-      await load();
-      workspace.refreshSchemaCache();
-    } catch (err: any) {
-      fkError = String(err);
+    } catch (err: unknown) {
+      if (isApprovalCancelled(err)) return;
+      if (epoch === workspace.sessionEpoch) {
+        fkError = apiErrorMessage(err);
+      }
     } finally {
       fkBusy = false;
+    }
+
+    if (created && epoch === workspace.sessionEpoch) {
+      try {
+        await load();
+      } catch (err: unknown) {
+        toasts.info(t('common.refresh_failed', { err: apiErrorMessage(err) }));
+      }
+      await workspace.refreshAfterMutation({ schema: true, logs: true });
     }
   }
 
@@ -129,35 +166,47 @@
     return out;
   });
 
-  async function load() {
-    if (!workspace.activeConnection) return;
-    loading = true;
-    const map: Record<string, FullTableSchema> = {};
-    for (const t of workspace.tables) {
-      try {
-        map[t.name] = await api.getFullSchema(workspace.activeConnection.id, t.name);
-      } catch {
-        // skip unreadable objects
-      }
-    }
-    schemas = map;
-    // default layout: grid, for tables without a stored position
-    const names = Object.keys(map);
+  function applyDefaultLayout(names: string[], resetAll = false) {
     const cols = Math.max(1, Math.ceil(Math.sqrt(names.length)));
+    if (resetAll) workspace.erdPositions = {};
     names.forEach((name, i) => {
-      if (!workspace.erdPositions[name]) {
+      if (resetAll || !workspace.erdPositions[name]) {
         const row = Math.floor(i / cols);
         const col = i % cols;
         workspace.erdPositions[name] = { x: 60 + col * (NODE_W + 60), y: 50 + row * 230 };
       }
     });
+  }
+
+  async function load() {
+    const connId = workspace.activeConnection?.id;
+    if (!connId) return;
+    const seq = ++loadSeq;
+    const epoch = workspace.sessionEpoch;
+    const tablesSnapshot = [...workspace.tables];
+    loading = true;
+    const map: Record<string, FullTableSchema> = {};
+    for (const tbl of tablesSnapshot) {
+      if (seq !== loadSeq || epoch !== workspace.sessionEpoch) return;
+      try {
+        map[tbl.name] = await api.getFullSchema(connId, tbl.name);
+      } catch {
+        // skip unreadable objects
+      }
+    }
+    if (seq !== loadSeq || epoch !== workspace.sessionEpoch) return;
+    schemas = map;
+    applyDefaultLayout(Object.keys(map), false);
     loading = false;
   }
 
   $effect(() => {
     // reload when connection/table list changes
-    if (workspace.activeConnection && workspace.tables) {
-      load();
+    const connId = workspace.activeConnection?.id;
+    const _tables = workspace.tables;
+    void _tables;
+    if (connId) {
+      untrack(() => load());
     }
   });
 
@@ -204,8 +253,20 @@
   }
 
   function autoLayout() {
-    workspace.erdPositions = {};
-    load();
+    applyDefaultLayout(Object.keys(schemas), true);
+  }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (confirmDialog.current || e.defaultPrevented || e.key !== 'Escape') return;
+    if (fkTarget && !fkBusy) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      closeFkModal();
+    } else if (!workspace.hasOpenModal && linkMode) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      cancelLink();
+    }
   }
 
   // canvas size = furthest node + margin
@@ -229,7 +290,7 @@
   {/if}
 {/snippet}
 
-<svelte:window onpointermove={onPointerMove} onpointerup={endDrag} />
+<svelte:window onpointermove={onPointerMove} onpointerup={endDrag} onkeydown={handleKeyDown} />
 
 <div class="flex-1 flex flex-col h-full bg-app text-xs select-none overflow-hidden">
   <!-- Toolbar -->
@@ -255,17 +316,17 @@
         <span>{t('erd.new_relation')}</span>
       </button>
       <div class="w-px h-4 bg-strong mx-1"></div>
-      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={() => (zoom = Math.max(0.4, zoom - 0.15))} title={t('erd.zoom_out')}>
+      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={() => (zoom = Math.max(0.4, zoom - 0.15))} title={t('erd.zoom_out')} aria-label={t('erd.zoom_out')}>
         <ZoomOut class="w-3.5 h-3.5" />
       </button>
       <span class="w-10 text-center text-[10px] font-mono text-muted">{Math.round(zoom * 100)}%</span>
-      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={() => (zoom = Math.min(2, zoom + 0.15))} title={t('erd.zoom_in')}>
+      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={() => (zoom = Math.min(2, zoom + 0.15))} title={t('erd.zoom_in')} aria-label={t('erd.zoom_in')}>
         <ZoomIn class="w-3.5 h-3.5" />
       </button>
-      <button class="p-1.5 rounded hover:bg-hover text-muted ml-1" onclick={autoLayout} title={t('erd.autolayout')}>
+      <button class="p-1.5 rounded hover:bg-hover text-muted ml-1" onclick={autoLayout} title={t('erd.autolayout')} aria-label={t('erd.autolayout')}>
         <Maximize class="w-3.5 h-3.5" />
       </button>
-      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={load} title={t('erd.reload')}>
+      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={load} title={t('erd.reload')} aria-label={t('erd.reload')}>
         <RefreshCw class="w-3.5 h-3.5" />
       </button>
     </div>
@@ -406,13 +467,23 @@
   <!-- FK creation modal -->
   {#if fkTarget && linkSource}
     <div class="fixed inset-0 bg-black/60 backdrop-blur-[2px] flex items-center justify-center z-50 p-4">
-      <div class="bg-panel border border-strong rounded-xl w-full max-w-md shadow-2xl overflow-hidden">
+      <div
+        class="bg-panel border border-strong rounded-xl w-full max-w-md shadow-2xl overflow-hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('fk.title')}
+      >
         <div class="px-4 py-3 border-b border-edge bg-elevated flex items-center justify-between">
           <div class="flex items-center gap-2 text-fg font-semibold text-sm">
             <Link2 class="w-4 h-4 text-accent" />
             <span>{t('fk.title')}</span>
           </div>
-          <button class="p-1 rounded hover:bg-hover text-faint" onclick={closeFkModal}>
+          <button
+            class="p-1 rounded hover:bg-hover text-faint disabled:opacity-40"
+            onclick={closeFkModal}
+            disabled={fkBusy}
+            aria-label={t('common.close')}
+          >
             <X class="w-4 h-4" />
           </button>
         </div>

@@ -1,6 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { exit } from '@tauri-apps/plugin-process';
+  import { isTauri } from '$lib/api/client';
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
+  import { matchesShortcut } from '$lib/utils/keyboard';
   import TitleBar from '$lib/components/chrome/TitleBar.svelte';
   import Sidebar from '$lib/components/chrome/Sidebar.svelte';
   import TabBar from '$lib/components/chrome/TabBar.svelte';
@@ -24,42 +29,95 @@
   import ConfirmDialog from '$lib/components/modals/ConfirmDialog.svelte';
   import Toasts from '$lib/components/chrome/Toasts.svelte';
   import Logo from '$lib/components/chrome/Logo.svelte';
-  import { Plus, Database, Terminal } from 'lucide-svelte';
+  import { Plus, Terminal } from 'lucide-svelte';
   import { t } from '$lib/i18n/i18n.svelte';
 
-  onMount(async () => {
-    await workspace.init();
-    // Silent background check; failures (offline) are ignored.
-    checkForUpdates(false);
+  onMount(() => {
+    let disposed = false;
+    let unlistenClose: (() => void) | null = null;
+    let closeConfirmPending = false;
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (workspace.hasUnsavedWork()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    if (isTauri) {
+      getCurrentWindow()
+        .onCloseRequested(async (event) => {
+          event.preventDefault();
+          if (closeConfirmPending) return;
+          if (workspace.hasUnsavedWork()) {
+            closeConfirmPending = true;
+            try {
+              const ok = await confirmDialog.ask({
+                title: t('confirm.quit_title'),
+                message: t('confirm.quit_msg'),
+                confirmLabel: t('confirm.quit'),
+                danger: true,
+              });
+              if (!ok) return;
+            } finally {
+              closeConfirmPending = false;
+            }
+          }
+          try {
+            await getCurrentWindow().destroy();
+          } catch {
+            await exit(0);
+          }
+        })
+        .then((unlisten) => {
+          if (disposed) unlisten();
+          else unlistenClose = unlisten;
+        })
+        .catch(() => {});
+    }
+
+    workspace.init().then(() => {
+      // Silent background check; failures (offline) are ignored.
+      checkForUpdates(false);
+    });
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      unlistenClose?.();
+    };
   });
 
   let activeTab = $derived(
-    workspace.tabs.find((t) => t.id === workspace.activeTabId)
+    workspace.tabs.find((tb) => tb.id === workspace.activeTabId)
   );
 
   function handleKeyDown(e: KeyboardEvent) {
-    if ((e.metaKey || e.ctrlKey) && e.key === 't') {
+    if (workspace.hasOpenModal) return;
+
+    if (matchesShortcut(e, 't', { mod: true })) {
       e.preventDefault();
       workspace.openQueryTab();
-    } else if ((e.metaKey || e.ctrlKey) && e.key === 'w') {
+    } else if (matchesShortcut(e, 'w', { mod: true })) {
       e.preventDefault();
       if (workspace.activeTabId) {
         const tabId = workspace.activeTabId;
         workspace.requestCloseTabs([tabId], () => workspace.closeTab(tabId));
       }
-    } else if ((e.metaKey || e.ctrlKey) && e.key === 'j') {
+    } else if (matchesShortcut(e, 'j', { mod: true })) {
       e.preventDefault();
       workspace.isLogConsoleOpen = !workspace.isLogConsoleOpen;
-    } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'F') {
+    } else if (matchesShortcut(e, 'f', { mod: true, shift: true })) {
       e.preventDefault();
       workspace.isGlobalSearchModalOpen = true;
-    } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'A') {
+    } else if (matchesShortcut(e, 'a', { mod: true, shift: true })) {
       e.preventDefault();
       workspace.openAuditTab();
-    } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'E') {
+    } else if (matchesShortcut(e, 'e', { mod: true, shift: true })) {
       e.preventDefault();
       workspace.openErdTab();
-    } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'D') {
+    } else if (matchesShortcut(e, 'd', { mod: true, shift: true })) {
       e.preventDefault();
       workspace.openDashboardTab();
     }

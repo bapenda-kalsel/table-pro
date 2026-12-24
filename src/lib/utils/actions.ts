@@ -6,5 +6,7 @@ import { tick } from 'svelte';
  * focus from assistive-tech users before the page context is ready.
  */
 export function focusOnMount(node: HTMLElement) {
-  tick().then(() => node.focus());
+  tick().then(() => {
+    if (node.isConnected) node.focus();
+  });
 }

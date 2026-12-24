@@ -90,6 +90,7 @@
       class="p-1.5 rounded-md hover:bg-hover text-muted hover:text-fg transition-colors border border-transparent hover:border-edge"
       onclick={() => (workspace.isGlobalSearchModalOpen = true)}
       title={t('titlebar.find_text_hint')}
+      aria-label={t('titlebar.find_text_hint')}
     >
       <Search class="w-3.5 h-3.5" />
     </button>
@@ -99,6 +100,7 @@
       class="p-1.5 rounded-md hover:bg-hover text-muted hover:text-fg transition-colors border border-transparent hover:border-edge"
       onclick={() => workspace.openErdTab()}
       title={t('titlebar.erd_hint')}
+      aria-label={t('titlebar.erd_hint')}
     >
       <Network class="w-3.5 h-3.5" />
     </button>
@@ -108,6 +110,7 @@
       class="p-1.5 rounded-md hover:bg-hover text-muted hover:text-fg transition-colors border border-transparent hover:border-edge"
       onclick={() => workspace.openDashboardTab()}
       title={t('titlebar.dashboard_hint')}
+      aria-label={t('titlebar.dashboard_hint')}
     >
       <Gauge class="w-3.5 h-3.5" />
     </button>
@@ -117,6 +120,7 @@
       class="p-1.5 rounded-md hover:bg-hover text-muted hover:text-fg transition-colors border border-transparent hover:border-edge"
       onclick={() => workspace.openAuditTab()}
       title={t('titlebar.audit_hint')}
+      aria-label={t('titlebar.audit_hint')}
     >
       <ShieldCheck class="w-3.5 h-3.5" />
     </button>
@@ -126,6 +130,7 @@
       class="p-1.5 rounded-md hover:bg-hover text-muted hover:text-fg transition-colors border border-transparent hover:border-edge"
       onclick={() => (workspace.isMaintenanceModalOpen = true)}
       title={t('titlebar.maintenance_hint')}
+      aria-label={t('titlebar.maintenance_hint')}
     >
       <Wrench class="w-3.5 h-3.5" />
     </button>
@@ -139,6 +144,8 @@
       }`}
       onclick={() => (workspace.isLogConsoleOpen = !workspace.isLogConsoleOpen)}
       title={t('titlebar.console_hint')}
+      aria-label={t('titlebar.console_hint')}
+      aria-pressed={workspace.isLogConsoleOpen}
     >
       <Terminal class="w-3.5 h-3.5" />
     </button>
@@ -150,6 +157,7 @@
       class="p-1.5 rounded-md hover:bg-hover text-muted hover:text-fg transition-colors border border-transparent hover:border-edge"
       onclick={() => checkForUpdates(true)}
       title={t('titlebar.update_hint')}
+      aria-label={t('titlebar.update_hint')}
     >
       <ArrowDownToLine class="w-3.5 h-3.5" />
     </button>
@@ -159,6 +167,7 @@
       class="p-1.5 rounded-md hover:bg-hover text-muted hover:text-fg transition-colors border border-transparent hover:border-edge"
       onclick={() => theme.toggle()}
       title={t('titlebar.theme_hint')}
+      aria-label={t('titlebar.theme_hint')}
     >
       {#if theme.current === 'dark'}
         <Sun class="w-3.5 h-3.5" />

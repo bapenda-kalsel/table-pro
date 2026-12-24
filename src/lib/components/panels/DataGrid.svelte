@@ -1,6 +1,10 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
   import { api } from '$lib/api';
+  import { apiErrorMessage } from '$lib/api/errors';
   import type { QueryResultData, TableColumnMetadata } from '$lib/types';
   import {
     Plus,
@@ -13,10 +17,7 @@
     ChevronRight,
     ChevronsLeft,
     ChevronsRight,
-    Search,
-    SlidersHorizontal,
     Copy,
-    Maximize2,
     X,
     Edit3,
     Download,
@@ -26,10 +27,18 @@
   } from 'lucide-svelte';
   import { openPath } from '@tauri-apps/plugin-opener';
   import { buildInsertSql } from '$lib/utils/sql';
+  import {
+    canonicalJson,
+    extractPrimaryKey,
+    formatCellForDisplay,
+    formatCellForInput,
+    isSameCellValue,
+    parseEditedCellValue,
+  } from '$lib/utils/cellValue';
+  import { isEditableTarget, matchesShortcut } from '$lib/utils/keyboard';
   import { focusOnMount } from '$lib/utils/actions';
   import { t } from '$lib/i18n/i18n.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
-  import { confirmDialog } from '$lib/stores/confirm.svelte';
 
   let { tableName }: { tableName: string } = $props();
 
@@ -37,6 +46,7 @@
   let tableData = $state<QueryResultData | null>(null);
   let schema = $state<TableColumnMetadata[]>([]);
   let primaryKeys = $derived(schema.filter((c) => c.is_primary_key).map((c) => c.name));
+  let schemaByName = $derived(new Map(schema.map((c) => [c.name, c])));
 
   // Pagination & Filtering
   let limit = $state(100);
@@ -46,54 +56,86 @@
   let sortDir = $state<'ASC' | 'DESC'>('ASC');
 
   // Editing state
-  let editingCell = $state<{ rowIndex: number; colName: string } | null>(null);
+  let editingCell = $state<{
+    rowIndex: number;
+    colName: string;
+    initialValue: unknown;
+    dbValue: unknown;
+  } | null>(null);
   let editValue = $state('');
-  let selectedRows = $state<Set<number>>(new Set());
+  let editIsNull = $state(false);
+  const selectedRows = new SvelteSet<number>();
 
   // Row Detail Drawer (Spacebar)
   let detailDrawerRow = $state<any[] | null>(null);
   let copiedKind = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let loadSeq = 0;
+
+  onDestroy(() => {
+    loadSeq++;
+    if (copiedTimer !== null) clearTimeout(copiedTimer);
+  });
 
   function copyRowAs(kind: 'insert' | 'json') {
     if (!detailDrawerRow || !tableData) return;
     const obj: Record<string, unknown> = {};
-    tableData.columns.forEach((c, i) => (obj[c] = detailDrawerRow![i]));
-    const text = kind === 'insert' ? buildInsertSql(tableName, obj) : JSON.stringify(obj, null, 2);
-    navigator.clipboard.writeText(text);
+    const columnTypes: Record<string, string> = {};
+    tableData.columns.forEach((c, i) => {
+      obj[c] = detailDrawerRow![i];
+      const metaType = schemaByName.get(c)?.data_type ?? tableData!.column_types[i];
+      if (metaType) columnTypes[c] = metaType;
+    });
+    const dialect = workspace.activeConnection?.driver ?? 'sqlite';
+    const text =
+      kind === 'insert'
+        ? buildInsertSql(tableName, obj, dialect, columnTypes)
+        : JSON.stringify(obj, null, 2);
+    navigator.clipboard.writeText(text).catch(() => {});
     copiedKind = kind;
-    setTimeout(() => (copiedKind = null), 1500);
+    if (copiedTimer !== null) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      copiedKind = null;
+      copiedTimer = null;
+    }, 1500);
   }
 
   // Bulk Edit Modal (HeidiSQL Feature)
   let isBulkEditOpen = $state(false);
   let bulkEditColumn = $state('');
   let bulkEditValue = $state('');
+  let bulkEditIsNull = $state(false);
+
+  $effect(() => {
+    if (isBulkEditOpen) {
+      workspace.openLocalModal('datagrid-bulk-edit');
+      return () => workspace.closeLocalModal('datagrid-bulk-edit');
+    }
+  });
 
   // Export menu
   let isExportMenuOpen = $state(false);
 
   async function exportTable(format: 'csv' | 'json' | 'sql' | 'xlsx') {
-    if (!workspace.activeConnection) return;
+    const connId = workspace.activeConnection?.id;
+    if (!connId) return;
     isExportMenuOpen = false;
     try {
       // Export respects the currently active WHERE filter.
-      const res = await api.exportTable(
-        workspace.activeConnection.id,
-        tableName,
-        format,
-        filterText || undefined
-      );
+      const res = await api.exportTable(connId, tableName, format, filterText || undefined);
       toasts.success(t('grid.exported_msg', { count: res.row_count, path: res.file_path }));
-    } catch (err: any) {
-      toasts.error(t('grid.export_failed') + err);
+    } catch (err: unknown) {
+      toasts.error(t('grid.export_failed') + apiErrorMessage(err));
     }
   }
 
   async function openExportsFolder() {
+    isExportMenuOpen = false;
     try {
       await openPath(await api.getDataDir('exports'));
-    } catch (err: any) {
-      toasts.error(t('grid.open_exports_failed') + err);
+    } catch (err: unknown) {
+      toasts.error(t('grid.open_exports_failed') + apiErrorMessage(err));
     }
   }
 
@@ -104,47 +146,93 @@
   let totalPages = $derived(Math.max(1, Math.ceil((tableData?.total_rows ?? 0) / limit)));
   let currentPage = $derived(Math.min(totalPages, Math.floor(offset / limit) + 1));
 
+  function clearPageSelection() {
+    selectedRows.clear();
+    editingCell = null;
+    detailDrawerRow = null;
+  }
+
   function goToPage(page: number) {
     offset = Math.min(Math.max(page - 1, 0), totalPages - 1) * limit;
+    clearPageSelection();
     loadData();
   }
 
   function applyFilter() {
     offset = 0;
+    clearPageSelection();
     loadData();
   }
 
   function setLimit(n: number) {
     limit = n;
     offset = 0;
+    clearPageSelection();
     loadData();
   }
 
   async function loadData() {
-    if (!workspace.activeConnection) return;
+    const connId = workspace.activeConnection?.id;
+    const targetTable = tableName;
+    if (!connId || !targetTable) return;
+
+    const seq = ++loadSeq;
+    const epoch = workspace.sessionEpoch;
+    const reqLimit = limit;
+    const reqOffset = offset;
+    const reqFilter = filterText || undefined;
+    const reqSortBy = sortBy || undefined;
+    const reqSortDir = sortDir;
+
     loading = true;
     try {
-      schema = await api.getTableSchema(workspace.activeConnection.id, tableName);
-      tableData = await api.getTableData(
-        workspace.activeConnection.id,
-        tableName,
-        limit,
-        offset,
-        filterText || undefined,
-        sortBy || undefined,
-        sortDir
+      const nextSchema = await api.getTableSchema(connId, targetTable);
+      if (seq !== loadSeq || epoch !== workspace.sessionEpoch) return;
+
+      const nextData = await api.getTableData(
+        connId,
+        targetTable,
+        reqLimit,
+        reqOffset,
+        reqFilter,
+        reqSortBy,
+        reqSortDir,
       );
-    } catch (err: any) {
-      toasts.error(t('grid.load_failed') + err);
+      if (seq !== loadSeq || epoch !== workspace.sessionEpoch) return;
+
+      schema = nextSchema;
+      tableData = nextData;
+      clearPageSelection();
+
+      // If rows were deleted and the current page is now past the end, jump to the last valid page.
+      if (reqOffset > 0 && nextData.rows.length === 0 && nextData.total_rows > 0) {
+        const lastPageOffset = Math.max(0, Math.floor((nextData.total_rows - 1) / reqLimit) * reqLimit);
+        if (lastPageOffset !== offset) {
+          offset = lastPageOffset;
+          loadData();
+        }
+      }
+    } catch (err: unknown) {
+      if (seq === loadSeq && epoch === workspace.sessionEpoch) {
+        toasts.error(t('grid.load_failed') + apiErrorMessage(err));
+      }
     } finally {
-      loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
-    // Reload when tableName changes
-    if (tableName) {
-      loadData();
+    // Track table, active connection, and commit/restore refresh signals explicitly.
+    const tbl = tableName;
+    const connId = workspace.activeConnection?.id;
+    const _v = workspace.tableDataVersions[tbl] ?? 0;
+    const _g = workspace.globalDataVersion;
+    void _v;
+    void _g;
+    if (tbl && connId) {
+      untrack(() => loadData());
     }
   });
 
@@ -153,40 +241,52 @@
   // the backend enforces the same rule against metadata.
   let hasPk = $derived(primaryKeys.length > 0);
 
-  function getPkValues(row: any[]): Record<string, any> {
-    const pks: Record<string, any> = {};
-    if (tableData) {
-      for (const pk of primaryKeys) {
-        const idx = tableData.columns.indexOf(pk);
-        if (idx !== -1) {
-          pks[pk] = row[idx];
-        }
-      }
-    }
-    return pks;
+  function getPkValues(row: any[]): Record<string, any> | null {
+    if (!tableData) return null;
+    return extractPrimaryKey(row, tableData.columns, primaryKeys);
   }
 
-  function startEdit(rowIndex: number, colName: string, currentValue: any) {
+  function startEdit(rowIndex: number, colName: string, currentValue: unknown, dbValue: unknown) {
     if (!hasPk) {
       toasts.info(t('grid.no_pk'));
       return;
     }
-    editingCell = { rowIndex, colName };
-    editValue = currentValue === null ? '' : String(currentValue);
+    editingCell = { rowIndex, colName, initialValue: currentValue, dbValue };
+    editIsNull = currentValue === null || currentValue === undefined;
+    editValue = formatCellForInput(currentValue);
   }
 
-  function saveCellEdit(row: any[]) {
-    if (!editingCell || !tableData) return;
-    const { colName } = editingCell;
+  function saveCellEdit(row: any[]): boolean {
+    if (!editingCell || !tableData) return true;
+    const { colName, initialValue, dbValue } = editingCell;
     const pkValues = getPkValues(row);
-    if (Object.keys(pkValues).length === 0) {
+    if (!pkValues) {
       editingCell = null;
-      return;
+      return true;
     }
 
-    // Save into staged updates
-    workspace.stageUpdate(tableName, pkValues, { [colName]: editValue });
+    const colMeta = schemaByName.get(colName);
+    const origForType = typeof dbValue === 'number' ? dbValue : initialValue;
+    const parsed = parseEditedCellValue(editValue, colMeta, editIsNull, origForType);
+    if (parsed.error) {
+      toasts.error(
+        parsed.error === 'invalid_boolean'
+          ? t('grid.invalid_boolean', { col: colName })
+          : t('grid.invalid_number', { col: colName }),
+      );
+      editingCell = null;
+      return false;
+    }
+
     editingCell = null;
+
+    // Skip staging if the value did not actually change (e.g. clicking out of a NULL or 1/0 boolean cell).
+    if (isSameCellValue(parsed.value, initialValue)) {
+      return true;
+    }
+
+    workspace.stageUpdate(tableName, pkValues, { [colName]: parsed.value }, { [colName]: dbValue });
+    return true;
   }
 
   function addNewRow() {
@@ -198,8 +298,59 @@
     workspace.stageInsert(tableName, newRowObj);
   }
 
+  function commitStagedInsertCell(rowObj: Record<string, any>, col: string): boolean {
+    const raw = rowObj[col];
+    if (raw === '' || raw === null || raw === undefined) return true;
+    const colMeta = schemaByName.get(col);
+    const parsed = parseEditedCellValue(String(raw), colMeta, false);
+    if (parsed.error) {
+      toasts.error(
+        parsed.error === 'invalid_boolean'
+          ? t('grid.invalid_boolean', { col })
+          : t('grid.invalid_number', { col }),
+      );
+      return false;
+    }
+    rowObj[col] = parsed.value;
+    return true;
+  }
+
+  /**
+   * Flush and type-parse any active cell edit and all unblurred staged insert
+   * cells before previewing or committing so raw text is never submitted.
+   */
+  function flushPendingEditsForSubmit(): boolean {
+    if (editingCell && tableData) {
+      const row = tableData.rows[editingCell.rowIndex];
+      if (row && !saveCellEdit(row)) return false;
+    }
+    if (tableData) {
+      for (const newRow of staged.inserts) {
+        for (const col of tableData.columns) {
+          if (!commitStagedInsertCell(newRow, col)) return false;
+        }
+      }
+    }
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    return true;
+  }
+
+  function requestPreviewStaged() {
+    if (totalStaged === 0) return;
+    if (!flushPendingEditsForSubmit()) return;
+    workspace.previewStaged(tableName, primaryKeys);
+  }
+
+  function requestCommitStaged() {
+    if (totalStaged === 0) return;
+    if (!flushPendingEditsForSubmit()) return;
+    workspace.commitStaged(tableName, primaryKeys);
+  }
+
   async function markDeleteSelected() {
-    if (!tableData || selectedRows.size === 0) return;
+    if (!tableData || selectedRows.size === 0 || !hasPk) return;
     const ok = await confirmDialog.ask({
       title: t('confirm.delete_rows_title'),
       message: t('confirm.delete_rows_msg', { count: selectedRows.size }),
@@ -209,8 +360,8 @@
     if (!ok) return;
     for (const rowIdx of selectedRows) {
       const row = tableData.rows[rowIdx];
-      const pkValues = row ? getPkValues(row) : {};
-      if (Object.keys(pkValues).length > 0) {
+      const pkValues = row ? getPkValues(row) : null;
+      if (pkValues) {
         workspace.stageDelete(tableName, pkValues);
       }
     }
@@ -228,15 +379,37 @@
   }
 
   function applyBulkEdit() {
-    if (!tableData || !bulkEditColumn) return;
+    if (!tableData || !bulkEditColumn || !hasPk) return;
+    const colMeta = schemaByName.get(bulkEditColumn);
+    const colIdx = tableData.columns.indexOf(bulkEditColumn);
+
+    // Validate once before mutating staged changes.
+    const probe = parseEditedCellValue(bulkEditValue, colMeta, bulkEditIsNull);
+    if (probe.error) {
+      toasts.error(
+        probe.error === 'invalid_boolean'
+          ? t('grid.invalid_boolean', { col: bulkEditColumn })
+          : t('grid.invalid_number', { col: bulkEditColumn }),
+      );
+      return;
+    }
+
     for (const rowIdx of selectedRows) {
       const row = tableData.rows[rowIdx];
-      const pkValues = row ? getPkValues(row) : {};
-      if (Object.keys(pkValues).length > 0) {
-        workspace.stageUpdate(tableName, pkValues, { [bulkEditColumn]: bulkEditValue });
+      const pkValues = row ? getPkValues(row) : null;
+      if (pkValues) {
+        const dbVal = colIdx !== -1 ? row[colIdx] : undefined;
+        const parsed = parseEditedCellValue(bulkEditValue, colMeta, bulkEditIsNull, dbVal);
+        workspace.stageUpdate(
+          tableName,
+          pkValues,
+          { [bulkEditColumn]: parsed.value },
+          colIdx !== -1 ? { [bulkEditColumn]: dbVal } : undefined,
+        );
       }
     }
     isBulkEditOpen = false;
+    bulkEditIsNull = false;
     selectedRows.clear();
   }
 
@@ -253,27 +426,47 @@
       sortDir = 'ASC';
     }
     offset = 0;
+    clearPageSelection();
     loadData();
   }
 
   // Keyboard navigation & spacebar for detail drawer
   function handleKeyDown(e: KeyboardEvent) {
-    if (e.key === ' ' && selectedRows.size === 1 && !editingCell) {
+    if (confirmDialog.current || e.defaultPrevented) return;
+
+    if (e.key === 'Escape') {
+      if (isBulkEditOpen) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        isBulkEditOpen = false;
+      } else if (!workspace.hasOpenModal && isExportMenuOpen) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        isExportMenuOpen = false;
+      } else if (!workspace.hasOpenModal && detailDrawerRow) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        detailDrawerRow = null;
+      }
+      return;
+    }
+
+    if (workspace.hasOpenModal || isBulkEditOpen) return;
+
+    if (e.key === ' ' && selectedRows.size === 1 && !editingCell && !isEditableTarget(e.target)) {
       e.preventDefault();
       const rowIdx = Array.from(selectedRows)[0];
       if (tableData && tableData.rows[rowIdx]) {
         detailDrawerRow = detailDrawerRow ? null : tableData.rows[rowIdx];
       }
-    } else if ((e.metaKey || e.ctrlKey) && e.key === 's') {
+    } else if (matchesShortcut(e, 's', { mod: true })) {
       e.preventDefault();
-      if (totalStaged > 0) {
-        workspace.previewStaged(tableName, primaryKeys);
-      }
+      requestPreviewStaged();
     }
   }
 </script>
 
-<svelte:window onkeydown={handleKeyDown} />
+<svelte:window onkeydown={handleKeyDown} onclick={() => (isExportMenuOpen = false)} />
 
 <div class="flex-1 flex flex-col h-full bg-app text-xs select-none overflow-hidden relative">
   <!-- Toolbar: Filter bar & Actions -->
@@ -311,14 +504,23 @@
       <div class="relative">
         <button
           class="flex items-center gap-1 px-2.5 py-1 rounded-md bg-elevated hover:bg-hover border border-edge text-fg transition-colors"
-          onclick={() => (isExportMenuOpen = !isExportMenuOpen)}
+          onclick={(e) => {
+            e.stopPropagation();
+            isExportMenuOpen = !isExportMenuOpen;
+          }}
           title={t('grid.export_hint')}
         >
           <Download class="w-3.5 h-3.5 text-muted" />
           <span>{t('common.export')}</span>
         </button>
         {#if isExportMenuOpen}
-          <div class="absolute right-0 top-8 w-40 rounded-lg border border-edge bg-elevated shadow-2xl z-40 p-1 space-y-0.5">
+          <div
+            class="absolute right-0 top-8 w-40 rounded-lg border border-edge bg-elevated shadow-2xl z-40 p-1 space-y-0.5"
+            role="menu"
+            tabindex="-1"
+            onclick={(e) => e.stopPropagation()}
+            onkeydown={(e) => e.key === 'Escape' && (isExportMenuOpen = false)}
+          >
             {#each [
               ['csv', 'CSV (.csv)'],
               ['xlsx', 'Excel (.xlsx)'],
@@ -354,6 +556,8 @@
             if (tableData && tableData.columns.length > 0) {
               bulkEditColumn = tableData.columns[0];
             }
+            bulkEditValue = '';
+            bulkEditIsNull = false;
             isBulkEditOpen = true;
           }}
           title={hasPk ? t('grid.bulk_edit_hint') : t('grid.no_pk')}
@@ -377,7 +581,7 @@
     </div>
   </div>
 
-  <!-- Data Grid Virtualized Area -->
+  <!-- Data Grid Area -->
   <div class="flex-1 overflow-auto bg-app relative">
     {#if loading && tableData}
       <!-- Page-change progress bar: keeps current rows visible while fetching -->
@@ -424,12 +628,14 @@
             <th class="w-10 px-2 py-1.5 border-r border-edge text-center">
               <input
                 type="checkbox"
+                aria-label={t('grid.select_all')}
                 checked={selectedRows.size === tableData.rows.length && tableData.rows.length > 0}
                 onchange={(e) => {
+                  selectedRows.clear();
                   if ((e.target as HTMLInputElement).checked) {
-                    selectedRows = new Set(tableData!.rows.map((_, i) => i));
-                  } else {
-                    selectedRows.clear();
+                    for (let i = 0; i < tableData!.rows.length; i++) {
+                      selectedRows.add(i);
+                    }
                   }
                 }}
                 class="rounded bg-elevated border-strong accent-accent"
@@ -467,16 +673,50 @@
           {#each staged.inserts as newRow, i}
             <tr class="bg-ok-bg text-ok border-b border-ok-edge font-medium">
               <td class="px-2 py-1 border-r border-edge text-center text-[10px]">
-                <span class="text-ok font-bold">+</span>
+                <button
+                  class="p-0.5 rounded hover:bg-err-bg text-ok hover:text-err transition-colors"
+                  onclick={() => workspace.removeStagedInsert(tableName, i)}
+                  title={t('grid.remove_staged_row')}
+                  aria-label={t('grid.remove_staged_row')}
+                >
+                  <X class="w-3 h-3" />
+                </button>
               </td>
               {#each tableData.columns as col}
+                {@const isNullVal = newRow[col] === null}
+                {@const colMeta = schemaByName.get(col)}
                 <td class="px-3 py-1 border-r border-ok-edge truncate">
-                  <input
-                    type="text"
-                    bind:value={newRow[col]}
-                    placeholder={t('grid.auto')}
-                    class="w-full bg-transparent text-fg placeholder-faint focus:outline-none"
-                  />
+                  <div class="flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={isNullVal ? '' : newRow[col] ?? ''}
+                      oninput={(e) => {
+                        newRow[col] = (e.target as HTMLInputElement).value;
+                      }}
+                      onblur={() => commitStagedInsertCell(newRow, col)}
+                      placeholder={isNullVal ? 'NULL' : t('grid.auto')}
+                      class={`flex-1 min-w-0 bg-transparent focus:outline-none ${
+                        isNullVal ? 'placeholder-faint italic' : 'text-fg placeholder-faint'
+                      }`}
+                    />
+                    {#if !colMeta || colMeta.is_nullable}
+                      <button
+                        type="button"
+                        onmousedown={(e) => e.preventDefault()}
+                        onclick={() => {
+                          newRow[col] = isNullVal ? '' : null;
+                        }}
+                        class={`px-1 py-0.5 rounded text-[9px] font-mono border shrink-0 transition-colors ${
+                          isNullVal
+                            ? 'bg-accent-soft border-accent-edge text-accent font-bold'
+                            : 'bg-elevated border-edge text-faint hover:text-fg'
+                        }`}
+                        title={t('grid.set_null')}
+                      >
+                        NULL
+                      </button>
+                    {/if}
+                  </div>
                 </td>
               {/each}
             </tr>
@@ -484,10 +724,11 @@
 
           <!-- 2. Existing Database Rows -->
           {#each tableData.rows as row, rowIdx (rowIdx)}
-            {@const pkVals = getPkValues(row)}
-            {@const pkStr = JSON.stringify(pkVals)}
-            {@const isUpdated = staged.updates.some((u) => JSON.stringify(u.pk) === pkStr)}
-            {@const isDeleted = staged.deletes.some((d) => JSON.stringify(d) === pkStr)}
+            {@const pkVals = hasPk ? getPkValues(row) : null}
+            {@const pkStr = pkVals ? canonicalJson(pkVals) : null}
+            {@const updateEntry = pkStr ? staged.updates.find((u) => canonicalJson(u.pk) === pkStr) : undefined}
+            {@const isUpdated = !!updateEntry}
+            {@const isDeleted = pkStr ? staged.deletes.some((d) => canonicalJson(d) === pkStr) : false}
             {@const isSelected = selectedRows.has(rowIdx)}
 
             <tr
@@ -514,6 +755,7 @@
               <td class="px-2 py-1.5 border-r border-edge text-center" onclick={(e) => e.stopPropagation()}>
                 <input
                   type="checkbox"
+                  aria-label={t('grid.select_row', { row: offset + rowIdx + 1 })}
                   checked={isSelected}
                   onchange={(e) => {
                     if ((e.target as HTMLInputElement).checked) {
@@ -529,41 +771,72 @@
               <!-- Cells -->
               {#each tableData.columns as col, colIdx (col)}
                 {@const cellVal = row[colIdx]}
-                {@const updateEntry = staged.updates.find((u) => JSON.stringify(u.pk) === pkStr)}
-                {@const modifiedVal = updateEntry?.fields[col]}
-                {@const isCellModified = modifiedVal !== undefined}
-                {@const displayVal = isCellModified ? modifiedVal : cellVal}
+                {@const hasModified = updateEntry ? Object.prototype.hasOwnProperty.call(updateEntry.fields, col) : false}
+                {@const modifiedVal = hasModified ? updateEntry!.fields[col] : undefined}
+                {@const displayVal = hasModified ? modifiedVal : cellVal}
                 {@const isEditing = editingCell?.rowIndex === rowIdx && editingCell?.colName === col}
+                {@const colMeta = schemaByName.get(col)}
 
                 <td
                   class={`px-3 py-1.5 border-r border-edge truncate max-w-[240px] cursor-cell ${
-                    isCellModified ? 'bg-warn-bg text-warn font-semibold' : ''
+                    hasModified ? 'bg-warn-bg text-warn font-semibold' : ''
                   }`}
                   ondblclick={(e) => {
                     e.stopPropagation();
-                    startEdit(rowIdx, col, displayVal);
+                    startEdit(rowIdx, col, displayVal, cellVal);
                   }}
                 >
                   {#if isEditing}
-                    <input
-                      type="text"
-                      bind:value={editValue}
-                      onkeydown={(e) => {
-                        if (e.key === 'Enter') saveCellEdit(row);
-                        if (e.key === 'Escape') editingCell = null;
-                      }}
-                      onblur={() => saveCellEdit(row)}
-                      use:focusOnMount
-                      class="w-full bg-panel border border-accent text-fg px-1 py-0.5 rounded focus:outline-none text-[11px]"
-                    />
-                  {:else if displayVal === null}
+                    <div class="flex items-center gap-1">
+                      <input
+                        type="text"
+                        bind:value={editValue}
+                        placeholder={editIsNull ? 'NULL' : ''}
+                        onclick={(e) => e.stopPropagation()}
+                        oninput={() => {
+                          editIsNull = false;
+                        }}
+                        onkeydown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.stopPropagation();
+                            saveCellEdit(row);
+                          } else if (e.key === 'Escape') {
+                            e.stopPropagation();
+                            editingCell = null;
+                          }
+                        }}
+                        onblur={() => saveCellEdit(row)}
+                        use:focusOnMount
+                        class="flex-1 min-w-0 bg-panel border border-accent text-fg px-1 py-0.5 rounded focus:outline-none text-[11px]"
+                      />
+                      {#if !colMeta || colMeta.is_nullable}
+                        <button
+                          type="button"
+                          onmousedown={(e) => e.preventDefault()}
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            editIsNull = !editIsNull;
+                            if (editIsNull) editValue = '';
+                          }}
+                          class={`px-1 py-0.5 rounded text-[9px] font-mono border shrink-0 transition-colors ${
+                            editIsNull
+                              ? 'bg-accent-soft border-accent-edge text-accent font-bold'
+                              : 'bg-elevated border-edge text-faint hover:text-fg'
+                          }`}
+                          title={t('grid.set_null')}
+                        >
+                          NULL
+                        </button>
+                      {/if}
+                    </div>
+                  {:else if displayVal === null || displayVal === undefined}
                     <span class="text-faint">NULL</span>
                   {:else if typeof displayVal === 'boolean'}
                     <span class={displayVal ? 'text-ok' : 'text-err'}>
                       {displayVal ? 'true' : 'false'}
                     </span>
                   {:else}
-                    <span class="truncate">{displayVal}</span>
+                    <span class="truncate">{formatCellForDisplay(displayVal)}</span>
                   {/if}
                 </td>
               {/each}
@@ -596,6 +869,7 @@
         <select
           class="bg-app border border-edge rounded px-1.5 py-0.5 text-fg2 focus:outline-none focus:border-accent"
           title={t('grid.rows_per_page')}
+          aria-label={t('grid.rows_per_page')}
           value={limit}
           onchange={(e) => setLimit(Number((e.target as HTMLSelectElement).value))}
         >
@@ -609,6 +883,7 @@
           disabled={currentPage <= 1 || loading}
           onclick={() => goToPage(1)}
           title={t('grid.first_page')}
+          aria-label={t('grid.first_page')}
         >
           <ChevronsLeft class="w-3.5 h-3.5" />
         </button>
@@ -617,6 +892,7 @@
           disabled={currentPage <= 1 || loading}
           onclick={() => goToPage(currentPage - 1)}
           title={t('grid.prev_page')}
+          aria-label={t('grid.prev_page')}
         >
           <ChevronLeft class="w-3.5 h-3.5" />
         </button>
@@ -626,6 +902,7 @@
           disabled={currentPage >= totalPages || loading}
           onclick={() => goToPage(currentPage + 1)}
           title={t('grid.next_page')}
+          aria-label={t('grid.next_page')}
         >
           <ChevronRight class="w-3.5 h-3.5" />
         </button>
@@ -634,6 +911,7 @@
           disabled={currentPage >= totalPages || loading}
           onclick={() => goToPage(totalPages)}
           title={t('grid.last_page')}
+          aria-label={t('grid.last_page')}
         >
           <ChevronsRight class="w-3.5 h-3.5" />
         </button>
@@ -666,7 +944,7 @@
 
         <button
           class="px-3 py-1 rounded-md bg-accent-soft hover:opacity-90 text-accent border border-accent-edge transition-colors flex items-center gap-1 font-medium"
-          onclick={() => workspace.previewStaged(tableName, primaryKeys)}
+          onclick={requestPreviewStaged}
           title={t('grid.review_hint')}
         >
           <Code class="w-3.5 h-3.5" />
@@ -675,7 +953,7 @@
 
         <button
           class="px-3.5 py-1 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-colors flex items-center gap-1"
-          onclick={() => workspace.commitStaged(tableName, primaryKeys)}
+          onclick={requestCommitStaged}
           title={t('grid.commit_hint')}
         >
           <Save class="w-3.5 h-3.5" />
@@ -690,7 +968,11 @@
     <div class="absolute right-0 top-0 bottom-0 w-80 bg-panel border-l border-edge shadow-2xl flex flex-col z-30">
       <div class="h-10 border-b border-edge px-3 flex items-center justify-between text-fg font-semibold">
         <span>{t('grid.row_detail')}</span>
-        <button class="p-1 rounded hover:bg-hover" onclick={() => (detailDrawerRow = null)}>
+        <button
+          class="p-1 rounded hover:bg-hover"
+          onclick={() => (detailDrawerRow = null)}
+          aria-label={t('common.close')}
+        >
           <X class="w-4 h-4 text-muted" />
         </button>
       </div>
@@ -699,7 +981,7 @@
           <div class="space-y-1">
             <div class="text-[10px] text-muted font-medium uppercase tracking-wider block">{col}</div>
             <div class="p-2 rounded bg-app border border-edge text-fg font-mono text-[11px] break-all select-text">
-              {detailDrawerRow[i] === null ? 'NULL' : detailDrawerRow[i]}
+              {formatCellForDisplay(detailDrawerRow[i])}
             </div>
           </div>
         {/each}
@@ -727,7 +1009,12 @@
   <!-- Bulk Edit Modal -->
   {#if isBulkEditOpen && tableData}
     <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50">
-      <div class="w-96 bg-panel border border-edge rounded-xl shadow-2xl p-4 space-y-4">
+      <div
+        class="w-96 bg-panel border border-edge rounded-xl shadow-2xl p-4 space-y-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('grid.bulk_title', { count: selectedRows.size })}
+      >
         <h3 class="font-bold text-fg text-sm">{t('grid.bulk_title', { count: selectedRows.size })}</h3>
         <p class="text-muted text-[11px]">
           {t('grid.bulk_desc')}
@@ -752,9 +1039,15 @@
             id="bulk-val"
             type="text"
             bind:value={bulkEditValue}
-            placeholder={t('grid.bulk_value_ph')}
-            class="w-full bg-input border border-edge rounded-md px-2.5 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px]"
+            disabled={bulkEditIsNull}
+            use:focusOnMount
+            placeholder={bulkEditIsNull ? 'NULL' : t('grid.bulk_value_ph')}
+            class="w-full bg-input border border-edge rounded-md px-2.5 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px] disabled:opacity-50"
           />
+          <label class="flex items-center gap-1.5 text-[11px] text-muted cursor-pointer pt-0.5">
+            <input type="checkbox" bind:checked={bulkEditIsNull} class="rounded accent-accent" />
+            <span>{t('grid.bulk_set_null')}</span>
+          </label>
         </div>
 
         <div class="flex justify-end gap-2 pt-2">

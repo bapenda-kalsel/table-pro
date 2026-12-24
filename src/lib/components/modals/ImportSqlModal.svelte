@@ -1,11 +1,16 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
   import { api } from '$lib/api';
-  import { withProdGuard } from '$lib/api/approval';
+  import { isTauri } from '$lib/api/client';
+  import { isApprovalCancelled, withProdGuard } from '$lib/api/approval';
+  import { apiErrorMessage } from '$lib/api/errors';
   import { ArchiveRestore, X, FileText, CheckCircle2, AlertTriangle } from 'lucide-svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { listen } from '@tauri-apps/api/event';
   import { t } from '$lib/i18n/i18n.svelte';
+  import { focusOnMount } from '$lib/utils/actions';
   import type { RestoreReport } from '$lib/types';
 
   let filePath = $state('');
@@ -14,9 +19,30 @@
   let errorMsg = $state<string | null>(null);
   let progress = $state<{ pct: number; statements: number } | null>(null);
 
-  const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  let runSeq = 0;
+  let activeUnlisten: (() => void) | null = null;
+  let lastConnId = $state<string | null>(null);
+
+  // Reset modal output when the active connection changes (unless a restore is running).
+  $effect(() => {
+    const connId = workspace.activeConnection?.id ?? null;
+    if (connId !== lastConnId) {
+      lastConnId = connId;
+      if (!isRestoring) {
+        filePath = '';
+        report = null;
+        errorMsg = null;
+      }
+    }
+  });
+
+  onDestroy(() => {
+    activeUnlisten?.();
+    activeUnlisten = null;
+  });
 
   async function pickFile() {
+    if (isRestoring) return;
     if (!isTauri) {
       filePath = '/mock/path/adminer-dump.sql.gz';
       return;
@@ -32,59 +58,97 @@
   }
 
   async function runRestore() {
-    if (!workspace.activeConnection || !filePath) return;
+    const connId = workspace.activeConnection?.id;
+    const targetFile = filePath.trim();
+    if (!connId || !targetFile || isRestoring) return;
+
+    const seq = ++runSeq;
+    const epoch = workspace.sessionEpoch;
     isRestoring = true;
     report = null;
     errorMsg = null;
-    progress = null;
+    progress = isTauri ? { pct: 0, statements: 0 } : null;
+
     // Correlates this restore's `restore-progress` events.
     const requestId = crypto.randomUUID();
     let unlisten: (() => void) | undefined;
-    if (isTauri) {
-      progress = { pct: 0, statements: 0 };
-      unlisten = await listen<{
-        request_id: string;
-        bytes_done: number;
-        bytes_total: number;
-        statements: number;
-      }>('restore-progress', (e) => {
-        const p = e.payload;
-        if (p.request_id !== requestId) return;
-        progress = {
-          pct: p.bytes_total
-            ? Math.min(100, (p.bytes_done / p.bytes_total) * 100)
-            : 0,
-          statements: p.statements,
-        };
-      });
-    }
+    let restored = false;
+
     try {
-      report = await withProdGuard((tok) =>
-        api.restoreSql(workspace.activeConnection!.id, filePath, requestId, tok)
+      if (isTauri) {
+        unlisten = await listen<{
+          request_id: string;
+          bytes_done: number;
+          bytes_total: number;
+          statements: number;
+        }>('restore-progress', (e) => {
+          if (seq !== runSeq) return;
+          const p = e.payload;
+          if (p.request_id !== requestId) return;
+          progress = {
+            pct: p.bytes_total ? Math.min(100, (p.bytes_done / p.bytes_total) * 100) : 0,
+            statements: p.statements,
+          };
+        });
+        activeUnlisten = unlisten;
+      }
+
+      const res = await withProdGuard((tok) =>
+        api.restoreSql(connId, targetFile, requestId, tok)
       );
-      await workspace.refreshTables();
-      await workspace.refreshSchemaCache();
-      await workspace.refreshLogs();
-    } catch (err: any) {
-      errorMsg = String(err);
+      restored = true;
+
+      if (seq !== runSeq || epoch !== workspace.sessionEpoch) return;
+      report = res;
+      workspace.bumpTableDataVersion();
+    } catch (err: unknown) {
+      if (isApprovalCancelled(err)) return;
+      if (seq === runSeq && epoch === workspace.sessionEpoch) {
+        errorMsg = apiErrorMessage(err);
+      }
     } finally {
-      isRestoring = false;
-      progress = null;
+      if (seq === runSeq) {
+        isRestoring = false;
+        progress = null;
+      }
       unlisten?.();
+      if (activeUnlisten === unlisten) {
+        activeUnlisten = null;
+      }
+    }
+
+    if (restored && epoch === workspace.sessionEpoch) {
+      await workspace.refreshAfterMutation({ tables: true, schema: true, logs: true });
     }
   }
 
   function close() {
+    if (isRestoring) return;
     workspace.isImportSqlModalOpen = false;
     filePath = '';
     report = null;
     errorMsg = null;
   }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (workspace.isImportSqlModalOpen && !confirmDialog.current && !e.defaultPrevented && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeyDown} />
 
 {#if workspace.isImportSqlModalOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-    <div class="w-[520px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none">
+    <div
+      class="w-[520px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('isql.title')}
+    >
       <!-- Header -->
       <div class="p-4 border-b border-edge flex items-center justify-between bg-subtle">
         <div class="flex items-center gap-2.5">
@@ -96,7 +160,12 @@
             <p class="text-muted text-[11px]">{t('isql.subtitle')}</p>
           </div>
         </div>
-        <button class="p-1 rounded hover:bg-hover text-muted hover:text-fg" onclick={close}>
+        <button
+          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={isRestoring}
+          aria-label={t('common.close')}
+        >
           <X class="w-4 h-4" />
         </button>
       </div>
@@ -110,12 +179,15 @@
               id="isql-file"
               type="text"
               bind:value={filePath}
+              disabled={isRestoring}
+              use:focusOnMount
               placeholder="/path/to/adminer-dump.sql | .sql.gz"
-              class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px]"
+              class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px] disabled:opacity-60"
             />
             <button
-              class="flex items-center gap-1 px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg transition-colors"
+              class="flex items-center gap-1 px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg transition-colors disabled:opacity-50"
               onclick={pickFile}
+              disabled={isRestoring}
             >
               <FileText class="w-3.5 h-3.5" /><span>{t('common.browse')}</span>
             </button>
@@ -180,7 +252,7 @@
               <div class="max-h-40 overflow-y-auto rounded-md border border-edge bg-elevated divide-y divide-edge">
                 {#each report.errors as e}
                   <div class="px-2.5 py-1.5 select-text">
-                    <div class="text-err text-[11px] font-mono">#{e.index} — {e.message}</div>
+                    <div class="text-err text-[11px] font-mono">#{e.index} - {e.message}</div>
                     <div class="text-faint font-mono text-[10px] truncate" title={e.snippet}>{e.snippet}</div>
                   </div>
                 {/each}
@@ -197,13 +269,17 @@
 
       <!-- Footer -->
       <div class="p-3 border-t border-edge bg-subtle flex justify-end gap-2">
-        <button class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg" onclick={close}>
+        <button
+          class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={isRestoring}
+        >
           {t('common.close')}
         </button>
         <button
           class="px-4 py-1.5 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-colors disabled:opacity-50"
           onclick={runRestore}
-          disabled={isRestoring || !filePath}
+          disabled={isRestoring || !filePath.trim()}
         >
           {isRestoring ? t('isql.restoring') : t('isql.restore')}
         </button>

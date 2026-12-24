@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
   import { workspace } from '$lib/stores/workspace.svelte';
   import { api } from '$lib/api';
+  import { apiErrorMessage } from '$lib/api/errors';
   import type { AuditStats, DatabaseStats } from '$lib/types';
   import {
     Gauge, RefreshCw, Database, HardDrive, Table, Eye, KeyRound, Zap, Rows3,
@@ -12,25 +14,43 @@
   let audit = $state<AuditStats | null>(null);
   let loading = $state(true);
   let loadError = $state<string | null>(null);
+  let loadSeq = 0;
+
+  onDestroy(() => {
+    loadSeq++;
+  });
 
   async function load() {
-    if (!workspace.activeConnection) return;
+    const connId = workspace.activeConnection?.id;
+    if (!connId) return;
+    const seq = ++loadSeq;
+    const epoch = workspace.sessionEpoch;
     loading = true;
     loadError = null;
     try {
-      [stats, audit] = await Promise.all([
-        api.getDatabaseStats(workspace.activeConnection.id),
+      const [nextStats, nextAudit] = await Promise.all([
+        api.getDatabaseStats(connId),
         api.getAuditStats(),
       ]);
-    } catch (err: any) {
-      loadError = String(err);
+      if (seq !== loadSeq || epoch !== workspace.sessionEpoch) return;
+      stats = nextStats;
+      audit = nextAudit;
+    } catch (err: unknown) {
+      if (seq === loadSeq && epoch === workspace.sessionEpoch) {
+        loadError = apiErrorMessage(err);
+      }
     } finally {
-      loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
-    if (workspace.activeConnection) load();
+    const connId = workspace.activeConnection?.id;
+    if (connId) {
+      untrack(() => load());
+    }
   });
 
   function fmtBytes(n: number): string {

@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
   import { workspace } from '$lib/stores/workspace.svelte';
   import { api } from '$lib/api';
+  import { apiErrorMessage } from '$lib/api/errors';
   import type { FullTableSchema } from '$lib/types';
   import { FileCode, Copy, Check, KeyRound, Link, Zap, Table2 } from 'lucide-svelte';
   import { t } from '$lib/i18n/i18n.svelte';
@@ -13,6 +15,13 @@
   let copied = $state(false);
   let loadError = $state<string | null>(null);
   let activeSection = $state<SectionKey>('columns');
+  let loadSeq = 0;
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onDestroy(() => {
+    loadSeq++;
+    if (copyTimer !== null) clearTimeout(copyTimer);
+  });
 
   let sections = $derived<{ key: SectionKey; label: string; icon: any }[]>([
     { key: 'columns', label: `${t('structure.sec_columns')} (${schema?.columns.length ?? 0})`, icon: Table2 },
@@ -23,26 +32,38 @@
   ]);
 
   $effect(() => {
-    if (tableName && workspace.activeConnection) {
-      loadStructure();
+    const tbl = tableName;
+    const connId = workspace.activeConnection?.id;
+    if (tbl && connId) {
+      untrack(() => loadStructure(connId, tbl));
     }
   });
 
-  async function loadStructure() {
-    if (!workspace.activeConnection) return;
+  async function loadStructure(connId: string, tbl: string) {
+    const seq = ++loadSeq;
+    const epoch = workspace.sessionEpoch;
+    schema = null;
     loadError = null;
     try {
-      schema = await api.getFullSchema(workspace.activeConnection.id, tableName);
-    } catch (err: any) {
-      loadError = String(err);
+      const res = await api.getFullSchema(connId, tbl);
+      if (seq !== loadSeq || epoch !== workspace.sessionEpoch) return;
+      schema = res;
+    } catch (err: unknown) {
+      if (seq === loadSeq && epoch === workspace.sessionEpoch) {
+        loadError = apiErrorMessage(err);
+      }
     }
   }
 
   function copyDdl() {
     if (!schema?.ddl) return;
-    navigator.clipboard.writeText(schema.ddl);
+    navigator.clipboard.writeText(schema.ddl).catch(() => {});
     copied = true;
-    setTimeout(() => (copied = false), 2000);
+    if (copyTimer !== null) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copied = false;
+      copyTimer = null;
+    }, 2000);
   }
 
 </script>

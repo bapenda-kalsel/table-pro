@@ -42,8 +42,23 @@ export class ApiError extends Error {
 /** Extract a human-readable message from any invoke rejection. */
 export function apiErrorMessage(err: unknown): string {
   if (err instanceof ApiError) return err.message;
-  if (err && typeof err === 'object' && 'message' in err) {
-    return String((err as { message: unknown }).message);
+  if (err && typeof err === 'object') {
+    const obj = err as Record<string, unknown>;
+    if ('message' in obj && obj.message != null && obj.message !== '') {
+      return String(obj.message);
+    }
+    if (obj.code === 'confirmation_required') {
+      const challenge = obj.challenge as { summary?: unknown } | undefined;
+      if (challenge?.summary) return String(challenge.summary);
+      return 'Confirmation required';
+    }
+    if (obj.code === 'not_connected') {
+      const id = obj.connection_id;
+      return id ? `Not connected to database '${id}'` : 'Not connected to database';
+    }
+    if ('code' in obj && obj.code != null) {
+      return String(obj.code);
+    }
   }
   return String(err);
 }
@@ -51,9 +66,10 @@ export function apiErrorMessage(err: unknown): string {
 /** Normalize any invoke rejection into an ApiError. */
 export function normalizeError(err: unknown): ApiError {
   if (err instanceof ApiError) return err;
-  if (err && typeof err === 'object' && 'code' in err && 'message' in err) {
-    const e = err as { code: string; message: unknown };
-    return new ApiError(e.code as ApiErrorCode, String(e.message), err);
+  if (err && typeof err === 'object' && 'code' in err) {
+    const e = err as { code: unknown };
+    const code = typeof e.code === 'string' ? (e.code as ApiErrorCode) : null;
+    return new ApiError(code, apiErrorMessage(err), err);
   }
   if (typeof err === 'string') {
     return new ApiError(null, err, err);

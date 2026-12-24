@@ -28,6 +28,29 @@ describe('normalizeError', () => {
     expect(apiErrorMessage(null)).toBe('null');
   });
 
+  it('maps confirmation_required without message field to ApiError preserving code and summary', () => {
+    const raw = {
+      code: 'confirmation_required',
+      challenge: {
+        token: 'tok-123',
+        summary: 'Drop table users?',
+        connection_name: 'Prod DB',
+      },
+    };
+    const err = normalizeError(raw);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.code).toBe('confirmation_required');
+    expect(err.message).toBe('Drop table users?');
+    expect(err.raw).toBe(raw);
+  });
+
+  it('maps not_connected without message field to readable ApiError', () => {
+    const raw = { code: 'not_connected', connection_id: 'prod-1' };
+    const err = normalizeError(raw);
+    expect(err.code).toBe('not_connected');
+    expect(err.message).toBe("Not connected to database 'prod-1'");
+  });
+
   it('wraps unknown values with a readable message', () => {
     expect(normalizeError(42).message).toBe('42');
   });

@@ -1,8 +1,10 @@
 <script lang="ts">
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
   import { api } from '$lib/api';
-  import { withProdGuard } from '$lib/api/approval';
-  import { Wrench, CheckCircle2, X, Archive, FolderOpen } from 'lucide-svelte';
+  import { isApprovalCancelled, withProdGuard } from '$lib/api/approval';
+  import { apiErrorMessage } from '$lib/api/errors';
+  import { Wrench, X, Archive, FolderOpen } from 'lucide-svelte';
   import { openPath } from '@tauri-apps/plugin-opener';
   import { t } from '$lib/i18n/i18n.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
@@ -10,7 +12,23 @@
   let selectedAction = $state<'vacuum' | 'integrity_check' | 'analyze' | 'reindex' | 'backup'>('vacuum');
   let isRunning = $state(false);
   let outputResult = $state<string | null>(null);
+  let errorMsg = $state<string | null>(null);
   let backupPath = $state<string | null>(null);
+
+  let runSeq = 0;
+  let lastConnId = $state<string | null>(null);
+
+  $effect(() => {
+    const connId = workspace.activeConnection?.id ?? null;
+    if (connId !== lastConnId) {
+      lastConnId = connId;
+      if (!isRunning) {
+        outputResult = null;
+        errorMsg = null;
+        backupPath = null;
+      }
+    }
+  });
 
   let actions = $derived<{ key: typeof selectedAction; title: string; desc: string }[]>([
     { key: 'vacuum', title: t('mt.act_vacuum'), desc: t('mt.act_vacuum_desc') },
@@ -21,40 +39,83 @@
   ]);
 
   async function executeMaintenance() {
-    if (!workspace.activeConnection) return;
+    const connId = workspace.activeConnection?.id;
+    if (!connId || isRunning) return;
+    const action = selectedAction;
+    const seq = ++runSeq;
+    const epoch = workspace.sessionEpoch;
+    let succeeded = false;
     isRunning = true;
     outputResult = null;
+    errorMsg = null;
     backupPath = null;
     try {
-      if (selectedAction === 'backup') {
-        backupPath = await api.backupDatabase(workspace.activeConnection.id);
-        outputResult = t('mt.backup_done', { path: backupPath });
+      if (action === 'backup') {
+        const path = await api.backupDatabase(connId);
+        succeeded = true;
+        if (seq !== runSeq || epoch !== workspace.sessionEpoch) return;
+        backupPath = path;
+        outputResult = t('mt.backup_done', { path });
       } else {
-        outputResult = await withProdGuard((tok) =>
-          api.runMaintenance(workspace.activeConnection!.id, selectedAction, undefined, tok)
+        const res = await withProdGuard((tok) =>
+          api.runMaintenance(connId, action, undefined, tok)
         );
+        succeeded = true;
+        if (seq !== runSeq || epoch !== workspace.sessionEpoch) return;
+        outputResult = res;
       }
-      await workspace.refreshLogs();
-    } catch (err: any) {
-      outputResult = 'Error: ' + err;
-      await workspace.refreshLogs();
+    } catch (err: unknown) {
+      if (isApprovalCancelled(err)) return;
+      if (seq === runSeq && epoch === workspace.sessionEpoch) {
+        errorMsg = apiErrorMessage(err);
+        await workspace.refreshLogs().catch(() => {});
+      }
     } finally {
-      isRunning = false;
+      if (seq === runSeq) {
+        isRunning = false;
+      }
+    }
+
+    if (succeeded && epoch === workspace.sessionEpoch) {
+      await workspace.refreshAfterMutation({ logs: true });
     }
   }
 
   async function openBackupsFolder() {
     try {
       await openPath(await api.getDataDir('backups'));
-    } catch (err: any) {
-      toasts.error(t('mt.open_failed') + err);
+    } catch (err: unknown) {
+      toasts.error(t('mt.open_failed') + apiErrorMessage(err));
+    }
+  }
+
+  function close() {
+    if (isRunning) return;
+    workspace.isMaintenanceModalOpen = false;
+    outputResult = null;
+    errorMsg = null;
+    backupPath = null;
+  }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (workspace.isMaintenanceModalOpen && !confirmDialog.current && !e.defaultPrevented && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
     }
   }
 </script>
 
+<svelte:window onkeydown={handleKeyDown} />
+
 {#if workspace.isMaintenanceModalOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-    <div class="w-[540px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none">
+    <div
+      class="w-[540px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('mt.title')}
+    >
       <!-- Header -->
       <div class="p-4 border-b border-edge flex items-center justify-between bg-subtle">
         <div class="flex items-center gap-2.5">
@@ -67,8 +128,10 @@
           </div>
         </div>
         <button
-          class="p-1 rounded hover:bg-hover text-muted hover:text-fg"
-          onclick={() => (workspace.isMaintenanceModalOpen = false)}
+          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={isRunning}
+          aria-label={t('common.close')}
         >
           <X class="w-4 h-4" />
         </button>
@@ -85,6 +148,7 @@
               name="maintenance-action"
               value={action.key}
               checked={selectedAction === action.key}
+              disabled={isRunning}
               onchange={() => (selectedAction = action.key)}
               class="mt-1 accent-accent"
             />
@@ -106,6 +170,11 @@
             {outputResult}
           </div>
         {/if}
+        {#if errorMsg}
+          <div class="p-3 rounded-md bg-err-bg border border-err-edge font-mono text-[11px] text-err select-text whitespace-pre-wrap">
+            {errorMsg}
+          </div>
+        {/if}
         {#if backupPath}
           <button
             class="flex items-center gap-1.5 text-[11px] text-accent hover:underline"
@@ -119,15 +188,16 @@
       <!-- Footer -->
       <div class="p-3 border-t border-edge bg-subtle flex justify-end gap-2">
         <button
-          class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg"
-          onclick={() => (workspace.isMaintenanceModalOpen = false)}
+          class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={isRunning}
         >
           {t('common.close')}
         </button>
         <button
           class="px-4 py-1.5 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-colors disabled:opacity-50"
           onclick={executeMaintenance}
-          disabled={isRunning}
+          disabled={isRunning || !workspace.activeConnection}
         >
           {isRunning ? t('mt.running') : t('mt.execute')}
         </button>

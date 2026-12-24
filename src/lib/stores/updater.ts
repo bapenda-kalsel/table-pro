@@ -5,6 +5,7 @@
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { isTauri } from '$lib/api/client';
+import { apiErrorMessage } from '$lib/api/errors';
 import { confirmDialog } from './confirm.svelte';
 import { toasts } from './toast.svelte';
 import { t } from '$lib/i18n/i18n.svelte';
@@ -37,6 +38,6 @@ export async function checkForUpdates(manual = false) {
     });
     if (restart) await relaunch();
   } catch (err) {
-    if (manual) toasts.error(t('update.failed', { err: String(err) }));
+    if (manual) toasts.error(t('update.failed', { err: apiErrorMessage(err) }));
   }
 }

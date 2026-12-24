@@ -1,25 +1,51 @@
 <script lang="ts">
   import { workspace } from '$lib/stores/workspace.svelte';
-  import { Code, Check, X, AlertTriangle, Save, RotateCcw } from 'lucide-svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
+  import { matchesShortcut } from '$lib/utils/keyboard';
+  import { focusOnMount } from '$lib/utils/actions';
+  import { Code, X, AlertTriangle, Save, RotateCcw } from 'lucide-svelte';
   import { t } from '$lib/i18n/i18n.svelte';
 
   function handleCommit() {
-    if (workspace.reviewTable) {
+    if (workspace.reviewTable && !workspace.isCommitting) {
       workspace.commitStaged(workspace.reviewTable, workspace.reviewPrimaryKeys);
     }
   }
 
   function handleDiscard() {
-    if (workspace.reviewTable) {
+    if (workspace.reviewTable && !workspace.isCommitting) {
       workspace.discardChanges(workspace.reviewTable);
-      workspace.isCodeReviewModalOpen = false;
+    }
+  }
+
+  function close() {
+    if (workspace.isCommitting) return;
+    workspace.isCodeReviewModalOpen = false;
+  }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (!workspace.isCodeReviewModalOpen || !workspace.stagedDiff || confirmDialog.current || e.defaultPrevented) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    } else if (matchesShortcut(e, 's', { mod: true })) {
+      e.preventDefault();
+      handleCommit();
     }
   }
 </script>
 
+<svelte:window onkeydown={handleKeyDown} />
+
 {#if workspace.isCodeReviewModalOpen && workspace.stagedDiff}
   <div class="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-    <div class="w-[680px] max-h-[85vh] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none">
+    <div
+      class="w-[680px] max-h-[85vh] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('review.title')}
+    >
       <!-- Modal Header -->
       <div class="p-4 border-b border-edge flex items-center justify-between bg-subtle">
         <div class="flex items-center gap-2.5">
@@ -34,8 +60,10 @@
           </div>
         </div>
         <button
-          class="p-1 rounded hover:bg-hover text-muted hover:text-fg"
-          onclick={() => (workspace.isCodeReviewModalOpen = false)}
+          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={workspace.isCommitting}
+          aria-label={t('common.close')}
         >
           <X class="w-4 h-4" />
         </button>
@@ -91,8 +119,9 @@
       <!-- Modal Footer -->
       <div class="p-3 border-t border-edge bg-panel flex items-center justify-between">
         <button
-          class="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 font-medium transition-colors"
+          class="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 font-medium transition-colors disabled:opacity-40"
           onclick={handleDiscard}
+          disabled={workspace.isCommitting}
         >
           <RotateCcw class="w-3.5 h-3.5" />
           <span>{t('review.discard')}</span>
@@ -100,14 +129,17 @@
 
         <div class="flex items-center gap-2">
           <button
-            class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg"
-            onclick={() => (workspace.isCodeReviewModalOpen = false)}
+            class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+            onclick={close}
+            disabled={workspace.isCommitting}
+            use:focusOnMount
           >
             {t('common.cancel')}
           </button>
           <button
-            class="flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-colors"
+            class="flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-colors disabled:opacity-50"
             onclick={handleCommit}
+            disabled={workspace.isCommitting}
           >
             <Save class="w-3.5 h-3.5" />
             <span>{t('review.commit')}</span>

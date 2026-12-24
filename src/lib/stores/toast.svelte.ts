@@ -11,11 +11,13 @@ export interface ToastItem {
 class ToastStore {
   items = $state<ToastItem[]>([]);
   private seq = 0;
+  private timers = new Map<number, ReturnType<typeof setTimeout>>();
 
   private push(kind: ToastKind, message: string, timeout: number) {
     const id = ++this.seq;
     this.items.push({ id, kind, message });
-    setTimeout(() => this.dismiss(id), timeout);
+    const timer = setTimeout(() => this.dismiss(id), timeout);
+    this.timers.set(id, timer);
   }
 
   error(message: string) {
@@ -31,6 +33,11 @@ class ToastStore {
   }
 
   dismiss(id: number) {
+    const timer = this.timers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.timers.delete(id);
+    }
     this.items = this.items.filter((t) => t.id !== id);
   }
 }

@@ -1,20 +1,30 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { workspace } from '$lib/stores/workspace.svelte';
   import { api } from '$lib/api';
   import { t } from '$lib/i18n/i18n.svelte';
   import { Terminal, Trash2, X, Copy, Check, Clock } from 'lucide-svelte';
 
   let copiedId = $state<string | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onDestroy(() => {
+    if (copyTimer !== null) clearTimeout(copyTimer);
+  });
 
   function copyLog(id: string, text: string) {
-    navigator.clipboard.writeText(text);
+    navigator.clipboard.writeText(text).catch(() => {});
     copiedId = id;
-    setTimeout(() => (copiedId = null), 2000);
+    if (copyTimer !== null) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copiedId = null;
+      copyTimer = null;
+    }, 2000);
   }
 
   async function clearLogs() {
     await api.clearSqlLogs();
-    await workspace.refreshLogs();
+    await workspace.refreshAfterMutation({ logs: true });
   }
 </script>
 
@@ -33,6 +43,7 @@
           class="p-1 rounded hover:bg-hover text-muted hover:text-fg transition-colors"
           onclick={clearLogs}
           title={t('console.clear_hint')}
+          aria-label={t('console.clear_hint')}
         >
           <Trash2 class="w-3 h-3" />
         </button>
@@ -40,6 +51,7 @@
           class="p-1 rounded hover:bg-hover text-muted hover:text-fg transition-colors"
           onclick={() => (workspace.isLogConsoleOpen = false)}
           title={t('console.close_hint')}
+          aria-label={t('console.close_hint')}
         >
           <X class="w-3.5 h-3.5" />
         </button>
@@ -75,6 +87,7 @@
               class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-hover text-muted hover:text-fg transition-opacity shrink-0 ml-2"
               onclick={() => copyLog(log.id, log.query)}
               title={t('console.copy_hint')}
+              aria-label={t('console.copy_hint')}
             >
               {#if copiedId === log.id}
                 <Check class="w-3 h-3 text-ok" />

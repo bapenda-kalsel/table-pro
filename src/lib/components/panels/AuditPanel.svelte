@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
   import { workspace } from '$lib/stores/workspace.svelte';
   import { api } from '$lib/api';
+  import { apiErrorMessage } from '$lib/api/errors';
   import type { AuditStats, SqlLogEntry } from '$lib/types';
   import {
     ShieldCheck,
@@ -31,13 +33,19 @@
 
   let lastExport = $state<string | null>(null);
   let storageDegraded = $state(false);
+  let loadSeq = 0;
+
+  onDestroy(() => {
+    loadSeq++;
+  });
 
   const STATEMENT_TYPES = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'DROP', 'ALTER', 'OTHER'];
 
   async function load() {
+    const seq = ++loadSeq;
     loading = true;
     try {
-      [entries, stats, storageDegraded] = await Promise.all([
+      const [nextEntries, nextStats, nextDegraded] = await Promise.all([
         api.getAuditLog({
           limit: filterLimit,
           text: filterText || undefined,
@@ -48,21 +56,33 @@
         api.getAuditStats(),
         api.isStorageDegraded(),
       ]);
-      entries = entries.slice().reverse(); // newest first for display
+      if (seq !== loadSeq) return;
+      entries = nextEntries.slice().reverse(); // newest first for display
+      stats = nextStats;
+      storageDegraded = nextDegraded;
+    } catch (err: unknown) {
+      if (seq === loadSeq) {
+        toasts.error(t('audit.load_failed') + apiErrorMessage(err));
+      }
     } finally {
-      loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
-    load();
+    // Load on mount and whenever active connection changes while scoped to current connection.
+    const _connId = onlyCurrentConn ? workspace.activeConnection?.id : null;
+    void _connId;
+    untrack(() => load());
   });
 
   async function exportAudit(format: 'csv' | 'json') {
     try {
       lastExport = await api.exportAuditLog(format);
-    } catch (err: any) {
-      toasts.error(t('grid.export_failed') + err);
+    } catch (err: unknown) {
+      toasts.error(t('grid.export_failed') + apiErrorMessage(err));
     }
   }
 
@@ -70,8 +90,8 @@
     try {
       const dir = await api.getDataDir('exports');
       await openPath(dir);
-    } catch (err: any) {
-      toasts.error(t('grid.open_exports_failed') + err);
+    } catch (err: unknown) {
+      toasts.error(t('grid.open_exports_failed') + apiErrorMessage(err));
     }
   }
 
@@ -82,7 +102,12 @@
       danger: true,
     });
     if (!ok) return;
-    await api.clearAuditLog();
+    try {
+      await api.clearAuditLog();
+    } catch (err: unknown) {
+      toasts.error(apiErrorMessage(err));
+      return;
+    }
     await load();
   }
 
@@ -121,6 +146,7 @@
         class="flex items-center gap-1 px-2 py-1 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 transition-colors"
         onclick={load}
         title={t('common.refresh')}
+        aria-label={t('common.refresh')}
       >
         <RefreshCw class="w-3.5 h-3.5" />
       </button>
@@ -142,6 +168,7 @@
         class="flex items-center gap-1 px-2 py-1 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 transition-colors"
         onclick={openExportsFolder}
         title={t('audit.open_exports')}
+        aria-label={t('audit.open_exports')}
       >
         <FolderOpen class="w-3.5 h-3.5" />
       </button>
@@ -149,6 +176,7 @@
         class="flex items-center gap-1 px-2 py-1 rounded-md bg-err-bg hover:opacity-90 text-err border border-err-edge transition-colors"
         onclick={clearAudit}
         title={t('audit.clear_hint')}
+        aria-label={t('audit.clear_hint')}
       >
         <Trash2 class="w-3.5 h-3.5" />
       </button>

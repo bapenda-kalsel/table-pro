@@ -1,8 +1,11 @@
 <script lang="ts">
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
   import { api } from '$lib/api';
+  import { apiErrorMessage } from '$lib/api/errors';
   import { t } from '$lib/i18n/i18n.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
+  import { focusOnMount } from '$lib/utils/actions';
   import { X, Sparkles, KeyRound } from 'lucide-svelte';
   import type { AiConfigView } from '$lib/types';
 
@@ -20,6 +23,7 @@
   let current = $state<AiConfigView | null>(null);
   let saving = $state(false);
   let errorMsg = $state<string | null>(null);
+  let loadSeq = 0;
 
   let providerMeta = $derived(PROVIDERS.find((p) => p.id === provider) ?? PROVIDERS[0]);
 
@@ -30,16 +34,21 @@
   });
 
   async function load() {
+    const seq = ++loadSeq;
     try {
-      current = await api.getAiConfig();
-      provider = current.provider;
-      model = current.model;
-      baseUrl = current.baseUrl ?? '';
+      const cfg = await api.getAiConfig();
+      if (seq !== loadSeq || !workspace.isAiSettingsOpen) return;
+      current = cfg;
+      provider = cfg.provider;
+      model = cfg.model;
+      baseUrl = cfg.baseUrl ?? '';
       apiKey = '';
       clearKey = false;
       errorMsg = null;
-    } catch (err: any) {
-      errorMsg = String(err);
+    } catch (err: unknown) {
+      if (seq === loadSeq) {
+        errorMsg = apiErrorMessage(err);
+      }
     }
   }
 
@@ -51,7 +60,13 @@
     }
   }
 
+  function close() {
+    if (saving) return;
+    workspace.isAiSettingsOpen = false;
+  }
+
   async function save() {
+    if (saving) return;
     saving = true;
     errorMsg = null;
     try {
@@ -65,23 +80,43 @@
       clearKey = false;
       toasts.success(t('ai.saved'));
       workspace.isAiSettingsOpen = false;
-    } catch (err: any) {
-      errorMsg = String(err);
+    } catch (err: unknown) {
+      errorMsg = apiErrorMessage(err);
     } finally {
       saving = false;
     }
   }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (workspace.isAiSettingsOpen && !confirmDialog.current && !e.defaultPrevented && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeyDown} />
 
 {#if workspace.isAiSettingsOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-    <div class="w-[440px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs select-none">
+    <div
+      class="w-[440px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('ai.settings_title')}
+    >
       <div class="p-4 border-b border-edge flex items-center justify-between bg-subtle rounded-t-xl">
         <div class="flex items-center gap-2 font-semibold text-fg">
           <Sparkles class="w-4 h-4 text-accent" />
           {t('ai.settings_title')}
         </div>
-        <button class="text-muted hover:text-fg" onclick={() => (workspace.isAiSettingsOpen = false)}>
+        <button
+          class="text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={saving}
+          aria-label={t('common.close')}
+        >
           <X class="w-4 h-4" />
         </button>
       </div>
@@ -93,6 +128,7 @@
           <select
             id="ai-provider"
             bind:value={provider}
+            use:focusOnMount
             onchange={(e) => selectProvider((e.target as HTMLSelectElement).value)}
             class="w-full bg-input border border-edge rounded-md px-2.5 py-1.5 text-fg focus:outline-none focus:border-accent"
           >
@@ -150,6 +186,8 @@
           </div>
         </div>
 
+        <div class="text-[11px] text-muted">{t('ai.privacy_note')}</div>
+
         {#if errorMsg}
           <div class="text-err text-[11px] bg-err-bg border border-err-edge rounded-md px-2.5 py-1.5">{errorMsg}</div>
         {/if}
@@ -157,8 +195,9 @@
 
       <div class="p-3 border-t border-edge flex justify-end gap-2 bg-subtle rounded-b-xl">
         <button
-          class="px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 transition-colors"
-          onclick={() => (workspace.isAiSettingsOpen = false)}
+          class="px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 transition-colors disabled:opacity-40"
+          onclick={close}
+          disabled={saving}
         >
           {t('common.cancel')}
         </button>

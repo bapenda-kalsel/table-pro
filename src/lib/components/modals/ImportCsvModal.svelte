@@ -1,10 +1,14 @@
 <script lang="ts">
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
   import { api } from '$lib/api';
-  import { withProdGuard } from '$lib/api/approval';
+  import { isTauri } from '$lib/api/client';
+  import { isApprovalCancelled, withProdGuard } from '$lib/api/approval';
+  import { apiErrorMessage } from '$lib/api/errors';
   import { FileUp, X, FileText, CheckCircle2 } from 'lucide-svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { t } from '$lib/i18n/i18n.svelte';
+  import { focusOnMount } from '$lib/utils/actions';
 
   let filePath = $state('');
   let targetTable = $state('');
@@ -12,9 +16,24 @@
   let resultMsg = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
 
-  const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  let runSeq = 0;
+  let lastConnId = $state<string | null>(null);
+
+  $effect(() => {
+    const connId = workspace.activeConnection?.id ?? null;
+    if (connId !== lastConnId) {
+      lastConnId = connId;
+      if (!isImporting) {
+        filePath = '';
+        targetTable = '';
+        resultMsg = null;
+        errorMsg = null;
+      }
+    }
+  });
 
   async function pickFile() {
+    if (isImporting) return;
     if (!isTauri) {
       filePath = '/mock/path/data.csv';
       if (!targetTable) targetTable = 'data';
@@ -27,46 +46,78 @@
     });
     if (typeof selected === 'string') {
       filePath = selected;
-      // Suggest a table name from the file stem.
+      // Suggest a table name from the file stem (handles both / and \ paths).
       if (!targetTable) {
-        const stem = selected.split('/').pop()?.replace(/\.[^.]+$/, '') ?? '';
+        const stem = selected.split(/[/\\]/).pop()?.replace(/\.[^.]+$/, '') ?? '';
         targetTable = stem.replace(/[^a-zA-Z0-9_]/g, '_');
       }
     }
   }
 
   async function runImport() {
-    if (!workspace.activeConnection || !filePath || !targetTable) return;
+    const connId = workspace.activeConnection?.id;
+    const file = filePath.trim();
+    const table = targetTable.trim();
+    if (!connId || !file || !table || isImporting) return;
+
+    const seq = ++runSeq;
+    const epoch = workspace.sessionEpoch;
+    let imported = false;
     isImporting = true;
     resultMsg = null;
     errorMsg = null;
     try {
       const count = await withProdGuard((tok) =>
-        api.importCsv(workspace.activeConnection!.id, targetTable, filePath, tok)
+        api.importCsv(connId, table, file, tok)
       );
-      resultMsg = t('ic.imported', { count, table: targetTable });
-      await workspace.refreshTables();
-      await workspace.refreshSchemaCache();
-      await workspace.refreshLogs();
-    } catch (err: any) {
-      errorMsg = String(err);
+      imported = true;
+      if (seq !== runSeq || epoch !== workspace.sessionEpoch) return;
+      resultMsg = t('ic.imported', { count, table });
+      workspace.bumpTableDataVersion(table);
+    } catch (err: unknown) {
+      if (isApprovalCancelled(err)) return;
+      if (seq === runSeq && epoch === workspace.sessionEpoch) {
+        errorMsg = apiErrorMessage(err);
+      }
     } finally {
-      isImporting = false;
+      if (seq === runSeq) {
+        isImporting = false;
+      }
+    }
+
+    if (imported && epoch === workspace.sessionEpoch) {
+      await workspace.refreshAfterMutation({ tables: true, schema: true, logs: true });
     }
   }
 
   function close() {
+    if (isImporting) return;
     workspace.isImportCsvModalOpen = false;
     filePath = '';
     targetTable = '';
     resultMsg = null;
     errorMsg = null;
   }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (workspace.isImportCsvModalOpen && !confirmDialog.current && !e.defaultPrevented && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeyDown} />
 
 {#if workspace.isImportCsvModalOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-    <div class="w-[480px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none">
+    <div
+      class="w-[480px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('ic.title')}
+    >
       <!-- Header -->
       <div class="p-4 border-b border-edge flex items-center justify-between bg-subtle">
         <div class="flex items-center gap-2.5">
@@ -78,7 +129,12 @@
             <p class="text-muted text-[11px]">{t('ic.subtitle')}</p>
           </div>
         </div>
-        <button class="p-1 rounded hover:bg-hover text-muted hover:text-fg" onclick={close}>
+        <button
+          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={isImporting}
+          aria-label={t('common.close')}
+        >
           <X class="w-4 h-4" />
         </button>
       </div>
@@ -92,12 +148,15 @@
               id="ic-file"
               type="text"
               bind:value={filePath}
+              disabled={isImporting}
+              use:focusOnMount
               placeholder="/path/to/data.csv"
-              class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px]"
+              class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px] disabled:opacity-60"
             />
             <button
-              class="flex items-center gap-1 px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg transition-colors"
+              class="flex items-center gap-1 px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg transition-colors disabled:opacity-50"
               onclick={pickFile}
+              disabled={isImporting}
             >
               <FileText class="w-3.5 h-3.5" /><span>{t('common.browse')}</span>
             </button>
@@ -110,8 +169,9 @@
             id="ic-table"
             type="text"
             bind:value={targetTable}
+            disabled={isImporting}
             placeholder={t('ic.table_ph')}
-            class="w-full bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px]"
+            class="w-full bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px] disabled:opacity-60"
           />
           <p class="text-[10px] text-faint">
             {t('ic.table_note')}
@@ -132,13 +192,17 @@
 
       <!-- Footer -->
       <div class="p-3 border-t border-edge bg-subtle flex justify-end gap-2">
-        <button class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg" onclick={close}>
+        <button
+          class="px-3 py-1.5 rounded-md hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          onclick={close}
+          disabled={isImporting}
+        >
           {t('common.close')}
         </button>
         <button
           class="px-4 py-1.5 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-colors disabled:opacity-50"
           onclick={runImport}
-          disabled={isImporting || !filePath || !targetTable}
+          disabled={isImporting || !filePath.trim() || !targetTable.trim()}
         >
           {isImporting ? t('ic.importing') : t('ic.import')}
         </button>

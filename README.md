@@ -42,6 +42,7 @@
 ### Power Tools
 - **Find Text in Database** (`⌘⇧F`) — HeidiSQL-style scan across all text columns
 - **Maintenance** — VACUUM, `PRAGMA integrity_check`, ANALYZE, REINDEX, **Backup** (`VACUUM INTO`)
+- **Restore SQL dump** — runs `.sql` / `.sql.gz` files (Adminer, mysqldump, `pg_dump --inserts`) with progress and a per-statement error report
 - **Import CSV** — header row becomes columns, table auto-created, wrapped in a transaction
 - **Query Audit Trail** (`⌘⇧A`) — every executed query persisted to `~/.tablepro/audit.jsonl`; stats, filtering, CSV/JSON export
 - Quick Switcher (`⌘P`), regex table filter in sidebar, real-time SQL console (`⌘J`)
@@ -49,7 +50,8 @@
 ### Security & Privacy
 - Passwords live in the **OS Keychain** (`com.tablepro.vault`) — never in config files, never committed to disk in plaintext
 - Connection profiles in `~/.tablepro/connections.json` with environment tags (`local` / `staging` / `production`)
-- 100% local — no telemetry, no external servers, your data never leaves your machine
+- No telemetry and no TablePro servers — the app talks directly to your databases
+- Two features contact third parties: the update check (GitHub Releases), and the optional AI assistant. When you use the assistant it sends your prompt, table/column names and types, and the current editor SQL to the provider you configured. Table rows are not fetched, but any values written in the prompt or SQL are included (recognised password literals are redacted)
 
 ### Internationalization
 - UI available in **English** and **Bahasa Indonesia** — toggle EN/ID in the title bar
@@ -64,7 +66,10 @@
 | Export CSV / JSON / SQL / XLSX | ✓ | ✓ | ✓ |
 | CSV import | ✓ | ✓ | ✓ |
 | Backup | `VACUUM INTO` + SQL dump fallback | SQL dump | SQL dump |
+| SQL dump restore | ✓ | ✓ | ✓ (`COPY … FROM stdin` dumps not supported) |
 | Maintenance | VACUUM / ANALYZE / REINDEX / integrity | OPTIMIZE / CHECK / ANALYZE | VACUUM / ANALYZE / REINDEX |
+
+Logical backups include tables, data, constraints, indexes, triggers and views. MySQL backups leave out stored routines and note this in the file. PostgreSQL backups cover the `public` schema and stop with an error on partitioned or inherited tables. For complete server backups, use `mysqldump` or `pg_dump`.
 
 ## Tech Stack
 
@@ -80,7 +85,7 @@
 ### Prerequisites
 
 - [Rust](https://rustup.rs) (stable)
-- [Node.js](https://nodejs.org) 18+ and [pnpm](https://pnpm.io)
+- [Node.js](https://nodejs.org) 22.12+ and [pnpm](https://pnpm.io)
 - Platform-specific requirements below
 
 ### Run from source
@@ -152,6 +157,8 @@ The workflow at `.github/workflows/release.yml` builds macOS, Linux, and Windows
 git tag v0.1.0
 git push origin v0.1.0
 ```
+
+The tag must match `version` in `src-tauri/tauri.conf.json`. The workflow needs the `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` secrets to sign the update files.
 
 ## Development
 

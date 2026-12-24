@@ -44,11 +44,12 @@
   }
 
   function openInQueryEditor(table: string) {
-    workspace.openQueryTab(`SELECT * FROM ${qi(table)} LIMIT 100;`);
+    const dialect = workspace.activeConnection?.driver ?? 'sqlite';
+    workspace.openQueryTab(`SELECT * FROM ${qi(table, dialect)} LIMIT 100;`);
   }
 
   function copyTableName(table: string) {
-    navigator.clipboard.writeText(table);
+    navigator.clipboard.writeText(table).catch(() => {});
     toasts.success(t('common.copied'));
   }
 
@@ -78,6 +79,7 @@
           class="p-1 rounded hover:bg-hover text-muted hover:text-accent transition-colors"
           onclick={() => (workspace.isCreateTableModalOpen = true)}
           title={t('sidebar.create_table_hint')}
+          aria-label={t('sidebar.create_table_hint')}
         >
           <Plus class="w-3 h-3" />
         </button>
@@ -85,6 +87,7 @@
           class="p-1 rounded hover:bg-hover text-muted hover:text-fg transition-colors"
           onclick={() => (workspace.isImportCsvModalOpen = true)}
           title={t('sidebar.import_hint')}
+          aria-label={t('sidebar.import_hint')}
         >
           <FileUp class="w-3 h-3" />
         </button>
@@ -92,6 +95,7 @@
           class="p-1 rounded hover:bg-hover text-muted hover:text-fg transition-colors"
           onclick={() => (workspace.isImportSqlModalOpen = true)}
           title={t('sidebar.restore_sql_hint')}
+          aria-label={t('sidebar.restore_sql_hint')}
         >
           <ArchiveRestore class="w-3 h-3" />
         </button>
@@ -99,6 +103,7 @@
           class="p-1 rounded hover:bg-hover text-muted hover:text-fg transition-colors"
           onclick={() => workspace.refreshTables()}
           title={t('sidebar.refresh_hint')}
+          aria-label={t('sidebar.refresh_hint')}
         >
           <RefreshCw class="w-3 h-3" />
         </button>
@@ -124,6 +129,8 @@
         }`}
         onclick={() => (isRegex = !isRegex)}
         title={t('sidebar.regex_hint')}
+        aria-label={t('sidebar.regex_hint')}
+        aria-pressed={isRegex}
       >
         .*
       </button>
@@ -198,6 +205,7 @@
             <button
               class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-hover text-muted hover:text-accent transition-opacity"
               title={t('sidebar.structure_hint')}
+              aria-label={t('sidebar.structure_hint')}
               onclick={(e) => {
                 e.stopPropagation();
                 workspace.openStructureTab(tbl.name);
@@ -272,5 +280,11 @@
 <svelte:window
   onclick={() => (ctxMenu = null)}
   oncontextmenu={() => (ctxMenu = null)}
-  onkeydown={(e) => e.key === 'Escape' && (ctxMenu = null)}
+  onkeydown={(e) => {
+    if (ctxMenu && !e.defaultPrevented && !workspace.hasOpenModal && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      ctxMenu = null;
+    }
+  }}
 />

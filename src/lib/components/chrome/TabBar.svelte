@@ -48,7 +48,13 @@
 <svelte:window
   onclick={() => (ctxMenu = null)}
   oncontextmenu={() => (ctxMenu = null)}
-  onkeydown={(e) => e.key === 'Escape' && (ctxMenu = null)}
+  onkeydown={(e) => {
+    if (ctxMenu && !e.defaultPrevented && !workspace.hasOpenModal && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      ctxMenu = null;
+    }
+  }}
 />
 
 <div class="h-9 bg-panel border-b border-edge flex items-center px-1 overflow-x-auto text-xs select-none">
@@ -61,9 +67,9 @@
           ? 'bg-app text-fg font-medium border-t-2 border-t-accent'
           : 'bg-panel text-muted hover:bg-elevated hover:text-fg'
       }`}
-      onclick={() => (workspace.activeTabId = tab.id)}
+      onclick={() => workspace.setActiveTab(tab.id)}
       oncontextmenu={(e) => openCtxMenu(e, tab.id)}
-      onkeydown={(e) => e.key === 'Enter' && (workspace.activeTabId = tab.id)}
+      onkeydown={(e) => e.key === 'Enter' && workspace.setActiveTab(tab.id)}
       tabindex="0"
       role="tab"
       aria-selected={isActive}
@@ -98,6 +104,7 @@
           requestClose(tab.id);
         }}
         title={t('tabbar.close_hint')}
+        aria-label={t('tabbar.close_hint')}
       >
         <X class="w-3 h-3" />
       </button>
@@ -109,6 +116,7 @@
     class="p-1.5 ml-1 rounded hover:bg-hover text-muted hover:text-fg transition-colors"
     onclick={() => workspace.openQueryTab()}
     title={t('tabbar.new_query_hint')}
+    aria-label={t('tabbar.new_query_hint')}
   >
     <Plus class="w-3.5 h-3.5" />
   </button>

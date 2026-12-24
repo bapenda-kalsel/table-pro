@@ -9,6 +9,17 @@ export interface ConfirmationChallenge {
   connection_name: string;
 }
 
+export class ApprovalCancelledError extends Error {
+  constructor() {
+    super('Operation cancelled');
+    this.name = 'ApprovalCancelledError';
+  }
+}
+
+export function isApprovalCancelled(err: unknown): boolean {
+  return err instanceof ApprovalCancelledError;
+}
+
 export function challengeOf(err: unknown): ConfirmationChallenge | null {
   if (err instanceof ApiError && err.code === 'confirmation_required') {
     const ch = (err.raw as { challenge?: ConfirmationChallenge } | null)?.challenge;
@@ -22,7 +33,8 @@ export function challengeOf(err: unknown): ConfirmationChallenge | null {
  * confirmation it throws `confirmation_required` with a one-shot token;
  * we ask the user once, then replay the SAME call with that token.
  * The token is bound to the exact request + session — there is nothing to
- * retry blindly and a declined prompt propagates the original error.
+ * retry blindly, and a declined prompt throws `ApprovalCancelledError` so
+ * callers can abort quietly instead of displaying an error.
  */
 export async function withProdGuard<T>(fn: (confirmToken?: string) => Promise<T>): Promise<T> {
   try {
@@ -37,6 +49,7 @@ export async function withProdGuard<T>(fn: (confirmToken?: string) => Promise<T>
         danger: true,
       });
       if (ok) return await fn(ch.token);
+      throw new ApprovalCancelledError();
     }
     throw err;
   }

@@ -1,13 +1,15 @@
 <script lang="ts">
   import { workspace } from '$lib/stores/workspace.svelte';
   import { api } from '$lib/api';
+  import { isTauri } from '$lib/api/client';
+  import { apiErrorMessage } from '$lib/api/errors';
   import type { ConnectionProfile, DatabaseDriverType, EnvironmentTag } from '$lib/types';
-  import { Database, Plus, Trash2, CheckCircle2, AlertCircle, X, Lock, FolderOpen, Plug, Network } from 'lucide-svelte';
+  import { Database, Plus, Trash2, CheckCircle2, AlertCircle, X, Lock, FolderOpen, Plug, Unplug, Network } from 'lucide-svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { t } from '$lib/i18n/i18n.svelte';
   import { confirmDialog } from '$lib/stores/confirm.svelte';
-
-  const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  import { toasts } from '$lib/stores/toast.svelte';
+  import { focusOnMount } from '$lib/utils/actions';
 
   async function pickDbFile() {
     if (!isTauri) {
@@ -27,7 +29,7 @@
   let selectedProfileId = $state<string | null>(null);
 
   // Form state
-  let formName = $state('My SQLite DB');
+  let formName = $state(t('conn.default_name'));
   let formDriver = $state<DatabaseDriverType>('sqlite');
   let formEnv = $state<EnvironmentTag>('local');
   let formFilePath = $state(':memory:');
@@ -116,7 +118,7 @@
 
   function resetForm() {
     selectedProfileId = null;
-    formName = 'New Database Connection';
+    formName = t('conn.new_name');
     formDriver = 'sqlite';
     formEnv = 'local';
     formFilePath = ':memory:';
@@ -169,8 +171,8 @@
     try {
       const pingMs = await api.testConnection(profile, formPassword || undefined, sshSecrets());
       testResult = { success: true, message: t('conn.test_ok', { ms: pingMs.toFixed(2) }) };
-    } catch (err: any) {
-      testResult = { success: false, message: String(err) };
+    } catch (err: unknown) {
+      testResult = { success: false, message: apiErrorMessage(err) };
     } finally {
       isTesting = false;
     }
@@ -182,14 +184,19 @@
 
     try {
       await api.saveConnectionProfile(profile, formPassword || undefined, sshSecrets());
-      await workspace.refreshConnections();
-      selectedProfileId = id;
-      testResult = { success: true, message: t('conn.saved') };
-      return id;
-    } catch (err: any) {
-      testResult = { success: false, message: String(err) };
+    } catch (err: unknown) {
+      testResult = { success: false, message: apiErrorMessage(err) };
       return null;
     }
+
+    selectedProfileId = id;
+    testResult = { success: true, message: t('conn.saved') };
+    try {
+      await workspace.refreshConnections();
+    } catch (err: unknown) {
+      toasts.info(t('common.refresh_failed', { err: apiErrorMessage(err) }));
+    }
+    return id;
   }
 
   async function handleDelete(id: string) {
@@ -199,9 +206,23 @@
       danger: true,
     });
     if (!ok) return;
-    await api.deleteConnectionProfile(id);
-    await workspace.refreshConnections();
-    resetForm();
+    try {
+      await api.deleteConnectionProfile(id);
+    } catch (err: unknown) {
+      testResult = { success: false, message: apiErrorMessage(err) };
+      return;
+    }
+
+    if (selectedProfileId === id) resetForm();
+    try {
+      await workspace.refreshConnections();
+    } catch (err: unknown) {
+      toasts.info(t('common.refresh_failed', { err: apiErrorMessage(err) }));
+    }
+  }
+
+  async function handleDisconnectActive() {
+    await workspace.disconnect();
   }
 
   /// Connect directly to an existing saved profile (TablePlus-style row action).
@@ -226,11 +247,26 @@
       workspace.isConnectionModalOpen = false;
     }
   }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (workspace.isConnectionModalOpen && !confirmDialog.current && !e.defaultPrevented && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      workspace.isConnectionModalOpen = false;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeyDown} />
 
 {#if workspace.isConnectionModalOpen}
   <div class="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-    <div class="w-[740px] h-[520px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none">
+    <div
+      class="w-[740px] h-[520px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('conn.title')}
+    >
       <!-- Header -->
       <div class="h-12 border-b border-edge px-4 flex items-center justify-between bg-subtle">
         <div class="flex items-center gap-2 font-bold text-fg text-sm">
@@ -240,6 +276,7 @@
         <button
           class="p-1 rounded hover:bg-hover text-muted hover:text-fg"
           onclick={() => (workspace.isConnectionModalOpen = false)}
+          aria-label={t('common.close')}
         >
           <X class="w-4 h-4" />
         </button>
@@ -278,16 +315,31 @@
                 </div>
 
                 <div class="flex items-center gap-0.5 shrink-0">
-                  <button
-                    class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-hover text-muted hover:text-ok transition-opacity"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      handleConnectExisting(conn.id);
-                    }}
-                    title={t('conn.connect_hint')}
-                  >
-                    <Plug class="w-3 h-3" />
-                  </button>
+                  {#if workspace.activeConnection?.id === conn.id}
+                    <button
+                      class="p-1 rounded hover:bg-hover text-ok hover:text-warn transition-colors"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        handleDisconnectActive();
+                      }}
+                      title={t('conn.disconnect_hint')}
+                      aria-label={t('conn.disconnect_hint')}
+                    >
+                      <Unplug class="w-3 h-3" />
+                    </button>
+                  {:else}
+                    <button
+                      class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-hover text-muted hover:text-ok transition-opacity"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        handleConnectExisting(conn.id);
+                      }}
+                      title={t('conn.connect_hint')}
+                      aria-label={t('conn.connect_hint')}
+                    >
+                      <Plug class="w-3 h-3" />
+                    </button>
+                  {/if}
                   <button
                     class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-hover text-muted hover:text-err transition-opacity"
                     onclick={(e) => {
@@ -295,6 +347,7 @@
                       handleDelete(conn.id);
                     }}
                     title={t('conn.delete_hint')}
+                    aria-label={t('conn.delete_hint')}
                   >
                     <Trash2 class="w-3 h-3" />
                   </button>
@@ -311,6 +364,7 @@
             <input
               type="text"
               id="conn-name" bind:value={formName}
+              use:focusOnMount
               placeholder={t('conn.name_ph')}
               class="w-full bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent"
             />
@@ -420,11 +474,12 @@
             </div>
 
             <div class="space-y-1.5">
-              <div class="flex items-center gap-1 text-[10px] text-muted uppercase font-semibold">
+              <label for="conn-password" class="flex items-center gap-1 text-[10px] text-muted uppercase font-semibold">
                 <Lock class="w-3 h-3 text-accent" />
                 <span>{t('conn.password')}</span>
-              </div>
+              </label>
               <input
+                id="conn-password"
                 type="password"
                 bind:value={formPassword}
                 placeholder={t('conn.password_ph')}
@@ -611,8 +666,9 @@
             {t('conn.save')}
           </button>
           <button
-            class="px-4 py-1.5 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-colors"
+            class="px-4 py-1.5 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-colors disabled:opacity-50"
             onclick={handleConnectAndClose}
+            disabled={workspace.isConnecting}
           >
             {t('conn.save_connect')}
           </button>

@@ -29,6 +29,7 @@
           class="p-0.5 rounded hover:bg-hover text-muted hover:text-fg shrink-0"
           onclick={() => toasts.dismiss(toast.id)}
           title={t('common.dismiss')}
+          aria-label={t('common.dismiss')}
         >
           <X class="w-3 h-3" />
         </button>

@@ -1,8 +1,10 @@
 <script lang="ts">
   import { workspace } from '$lib/stores/workspace.svelte';
+  import { confirmDialog } from '$lib/stores/confirm.svelte';
   import { api } from '$lib/api';
+  import { apiErrorMessage } from '$lib/api/errors';
   import type { GlobalSearchResult } from '$lib/types';
-  import { Search, X, Table, ArrowRight, Check } from 'lucide-svelte';
+  import { Search, X, Table, ArrowRight } from 'lucide-svelte';
   import { t } from '$lib/i18n/i18n.svelte';
   import { focusOnMount } from '$lib/utils/actions';
   import { toasts } from '$lib/stores/toast.svelte';
@@ -12,16 +14,41 @@
   let searchResults = $state<GlobalSearchResult[]>([]);
   let hasSearched = $state(false);
 
+  let searchSeq = 0;
+  let lastConnId = $state<string | null>(null);
+
+  $effect(() => {
+    const connId = workspace.activeConnection?.id ?? null;
+    if (connId !== lastConnId) {
+      lastConnId = connId;
+      searchSeq++;
+      searchResults = [];
+      hasSearched = false;
+      isSearching = false;
+    }
+  });
+
   async function performSearch() {
-    if (!keyword.trim() || !workspace.activeConnection) return;
+    const connId = workspace.activeConnection?.id;
+    const query = keyword.trim();
+    if (!query || !connId) return;
+
+    const seq = ++searchSeq;
+    const epoch = workspace.sessionEpoch;
     isSearching = true;
     hasSearched = true;
     try {
-      searchResults = await api.searchTextInDatabase(workspace.activeConnection.id, keyword);
-    } catch (err: any) {
-      toasts.error(t('gs.failed') + err);
+      const results = await api.searchTextInDatabase(connId, query);
+      if (seq !== searchSeq || epoch !== workspace.sessionEpoch) return;
+      searchResults = results;
+    } catch (err: unknown) {
+      if (seq === searchSeq && epoch === workspace.sessionEpoch) {
+        toasts.error(t('gs.failed') + apiErrorMessage(err));
+      }
     } finally {
-      isSearching = false;
+      if (seq === searchSeq) {
+        isSearching = false;
+      }
     }
   }
 
@@ -29,11 +56,26 @@
     workspace.openTableTab(tableName);
     workspace.isGlobalSearchModalOpen = false;
   }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (workspace.isGlobalSearchModalOpen && !confirmDialog.current && !e.defaultPrevented && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      workspace.isGlobalSearchModalOpen = false;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeyDown} />
 
 {#if workspace.isGlobalSearchModalOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-    <div class="w-[600px] max-h-[80vh] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none">
+    <div
+      class="w-[600px] max-h-[80vh] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('gs.title')}
+    >
       <!-- Modal Header -->
       <div class="p-4 border-b border-edge flex items-center justify-between bg-subtle">
         <div class="flex items-center gap-2.5">
@@ -48,6 +90,7 @@
         <button
           class="p-1 rounded hover:bg-hover text-muted hover:text-fg"
           onclick={() => (workspace.isGlobalSearchModalOpen = false)}
+          aria-label={t('common.close')}
         >
           <X class="w-4 h-4" />
         </button>
@@ -66,7 +109,7 @@
         <button
           class="px-4 py-2 rounded-md bg-accent-strong hover:opacity-95 text-white font-semibold transition-colors disabled:opacity-50"
           onclick={performSearch}
-          disabled={isSearching}
+          disabled={isSearching || !workspace.activeConnection}
         >
           {isSearching ? t('gs.searching') : t('gs.scan')}
         </button>
