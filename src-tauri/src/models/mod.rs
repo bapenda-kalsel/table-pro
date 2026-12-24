@@ -229,6 +229,65 @@ pub struct ExportResult {
     pub format: String,
 }
 
+/// One failed statement during a dump restore.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreError {
+    /// 1-based position of the statement in the dump.
+    pub index: usize,
+    /// Head of the failing statement (truncated).
+    pub snippet: String,
+    pub message: String,
+}
+
+/// Outcome of executing a `.sql`/`.sql.gz` dump file via `restore_sql`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreReport {
+    pub file_path: String,
+    /// Input was gzip-compressed (sniffed by magic bytes).
+    pub compressed: bool,
+    pub statements_total: usize,
+    pub statements_ok: usize,
+    pub statements_failed: usize,
+    /// MySQL `USE` statements skipped — the dump always restores into the
+    /// connection's own database.
+    pub statements_skipped: usize,
+    /// First N failures (capped) for display.
+    pub errors: Vec<RestoreError>,
+    pub elapsed_ms: f64,
+}
+
+const MAX_RESTORE_ERRORS: usize = 25;
+
+impl RestoreReport {
+    pub fn new(file_path: &str, compressed: bool) -> Self {
+        Self {
+            file_path: file_path.to_string(),
+            compressed,
+            statements_total: 0,
+            statements_ok: 0,
+            statements_failed: 0,
+            statements_skipped: 0,
+            errors: Vec::new(),
+            elapsed_ms: 0.0,
+        }
+    }
+
+    pub fn record_error(&mut self, index: usize, sql: &str, message: String) {
+        self.statements_failed += 1;
+        if self.errors.len() < MAX_RESTORE_ERRORS {
+            let mut snippet: String = sql.chars().take(160).collect();
+            if sql.chars().count() > 160 {
+                snippet.push('…');
+            }
+            self.errors.push(RestoreError {
+                index,
+                snippet,
+                message,
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseStats {
     pub driver_name: String,

@@ -1,5 +1,5 @@
 import { invoke, isTauri } from './client';
-import type { ExportResult, GlobalSearchResult } from '../types';
+import type { ExportResult, GlobalSearchResult, RestoreReport } from '../types';
 
 export const opsApi = {
   async runMaintenance(
@@ -53,6 +53,34 @@ export const opsApi = {
   ): Promise<number> {
     if (!isTauri) return 42;
     return invoke('import_csv', { connectionId, table, filePath, confirmToken: confirmToken ?? null });
+  },
+
+  async restoreSql(
+    connectionId: string,
+    filePath: string,
+    requestId?: string,
+    confirmToken?: string,
+  ): Promise<RestoreReport> {
+    if (!isTauri) {
+      return {
+        file_path: filePath,
+        compressed: filePath.endsWith('.gz'),
+        statements_total: 12,
+        statements_ok: 11,
+        statements_failed: 1,
+        statements_skipped: 1,
+        errors: [
+          { index: 7, snippet: 'CREATE TABLE broken (', message: 'syntax error near "("' },
+        ],
+        elapsed_ms: 42.7,
+      };
+    }
+    return invoke('restore_sql', {
+      connectionId,
+      filePath,
+      requestId: requestId ?? null,
+      confirmToken: confirmToken ?? null,
+    });
   },
 
   async backupDatabase(connectionId: string): Promise<string> {

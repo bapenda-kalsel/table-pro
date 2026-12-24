@@ -45,6 +45,7 @@ pub fn run() {
             commands::ops::search_text_in_database,
             commands::ops::export_table,
             commands::ops::import_csv,
+            commands::ops::restore_sql,
             commands::ops::backup_database,
             commands::ops::get_data_dir,
             // Logs & audit

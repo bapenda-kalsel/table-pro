@@ -5845,6 +5845,7 @@ dependencies = [
  "csv",
  "dirs 6.0.0",
  "fd-lock",
+ "flate2",
  "keyring",
  "reqwest 0.12.28",
  "russh",

@@ -17,6 +17,7 @@
   import GlobalSearchModal from '$lib/components/modals/GlobalSearchModal.svelte';
   import MaintenanceModal from '$lib/components/modals/MaintenanceModal.svelte';
   import ImportCsvModal from '$lib/components/modals/ImportCsvModal.svelte';
+  import ImportSqlModal from '$lib/components/modals/ImportSqlModal.svelte';
   import CreateTableModal from '$lib/components/modals/CreateTableModal.svelte';
   import AiSettingsModal from '$lib/components/modals/AiSettingsModal.svelte';
   import { checkForUpdates } from '$lib/stores/updater';
@@ -145,6 +146,7 @@
   <GlobalSearchModal />
   <MaintenanceModal />
   <ImportCsvModal />
+  <ImportSqlModal />
   <CreateTableModal />
   <AiSettingsModal />
   <ConfirmDialog />

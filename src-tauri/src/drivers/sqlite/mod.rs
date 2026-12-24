@@ -1,10 +1,10 @@
-use super::common::{staged, Dialect, ParamStyle};
+use super::common::{sqldump, staged, Dialect, ParamStyle};
 use super::DatabaseDriver;
 use crate::errors::{AppError, AppResult, ResultExt};
 use crate::models::{
     DatabaseStats, ExplainResult, ExplainStep, ExportResult, ForeignKeyInfo, ForeignKeySpec,
-    FullTableSchema, GlobalSearchResult, IndexInfo, QueryResultData, StagedCommitPayload,
-    StagedDiffSummary, TableColumnMetadata, TableInfo, TriggerInfo,
+    FullTableSchema, GlobalSearchResult, IndexInfo, QueryResultData, RestoreReport,
+    StagedCommitPayload, StagedDiffSummary, TableColumnMetadata, TableInfo, TriggerInfo,
 };
 use async_trait::async_trait;
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions, SqliteRow};
@@ -1001,6 +1001,58 @@ impl DatabaseDriver for SqliteDriver {
             .db_with(|e| format!("Transaction commit failed: {}", e))?;
 
         Ok(count)
+    }
+
+    async fn restore_sql(
+        &self,
+        file_path: &str,
+        progress: Option<sqldump::RestoreProgressFn>,
+    ) -> AppResult<RestoreReport> {
+        let started = Instant::now();
+        let mut reader = sqldump::StatementReader::open(
+            std::path::Path::new(file_path),
+            sqldump::DumpDialect::Sqlite,
+        )?;
+        let mut conn = self.pool.acquire().await.map_err(AppError::from)?;
+
+        // Restore-friendly pragmas: no fsync per commit, FK order tolerated.
+        let sync_before: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap_or(2);
+        let fk_before: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap_or(1);
+        let _ = sqlx::query("PRAGMA synchronous = OFF")
+            .execute(&mut *conn)
+            .await;
+        let _ = sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await;
+
+        let mut report = RestoreReport::new(file_path, reader.compressed());
+        let run = sqldump::execute_dump(
+            &mut reader,
+            &mut conn,
+            &mut report,
+            &sqldump::ExecOpts {
+                progress,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let _ = sqlx::query(&format!("PRAGMA synchronous = {}", sync_before))
+            .execute(&mut *conn)
+            .await;
+        let _ = sqlx::query(&format!("PRAGMA foreign_keys = {}", fk_before))
+            .execute(&mut *conn)
+            .await;
+
+        run?;
+        report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(report)
     }
 
     async fn backup_database(&self, dest_dir: &std::path::Path) -> AppResult<String> {

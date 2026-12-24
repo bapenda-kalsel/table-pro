@@ -4,8 +4,8 @@ use super::DatabaseDriver;
 use crate::errors::{AppError, AppResult, ResultExt};
 use crate::models::{
     DatabaseStats, ExplainResult, ExplainStep, ExportResult, ForeignKeyInfo, ForeignKeySpec,
-    FullTableSchema, GlobalSearchResult, IndexInfo, QueryResultData, StagedCommitPayload,
-    StagedDiffSummary, TableColumnMetadata, TableInfo, TriggerInfo,
+    FullTableSchema, GlobalSearchResult, IndexInfo, QueryResultData, RestoreReport,
+    StagedCommitPayload, StagedDiffSummary, TableColumnMetadata, TableInfo, TriggerInfo,
 };
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -896,6 +896,33 @@ impl DatabaseDriver for MysqlDriver {
             .await
             .db_with(|e| format!("Transaction commit failed: {}", e))?;
         Ok(count)
+    }
+
+    async fn restore_sql(
+        &self,
+        file_path: &str,
+        progress: Option<common::sqldump::RestoreProgressFn>,
+    ) -> AppResult<RestoreReport> {
+        let started = Instant::now();
+        let mut reader = common::sqldump::StatementReader::open(
+            std::path::Path::new(file_path),
+            common::sqldump::DumpDialect::Mysql,
+        )?;
+        let mut conn = self.pool.acquire().await.map_err(AppError::from)?;
+        let mut report = RestoreReport::new(file_path, reader.compressed());
+        common::sqldump::execute_dump(
+            &mut reader,
+            &mut conn,
+            &mut report,
+            &common::sqldump::ExecOpts {
+                skip_use: true,
+                progress,
+                ..Default::default()
+            },
+        )
+        .await?;
+        report.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(report)
     }
 
     async fn backup_database(&self, dest_dir: &std::path::Path) -> AppResult<String> {

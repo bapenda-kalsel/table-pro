@@ -1,8 +1,8 @@
 use crate::errors::AppResult;
 use crate::models::{
     DatabaseStats, ExplainResult, ExportResult, ForeignKeySpec, FullTableSchema,
-    GlobalSearchResult, QueryResultData, StagedCommitPayload, StagedDiffSummary,
-    TableColumnMetadata, TableInfo,
+    GlobalSearchResult, QueryResultData, RestoreReport, StagedCommitPayload,
+    StagedDiffSummary, TableColumnMetadata, TableInfo,
 };
 use async_trait::async_trait;
 
@@ -54,6 +54,15 @@ pub trait DatabaseDriver: Send + Sync {
     ) -> AppResult<ExportResult>;
     /// Import a CSV file into `table`. Creates the table (all TEXT columns) when missing.
     async fn import_csv(&self, table: &str, file_path: &str) -> AppResult<u64>;
+    /// Restore a `.sql`/`.sql.gz` dump (Adminer-compatible) by executing its
+    /// statements in order on a single dedicated connection. Per-statement
+    /// failures are collected into the report, not raised. `progress`, when
+    /// given, receives throttled (bytes consumed, bytes total, statements).
+    async fn restore_sql(
+        &self,
+        file_path: &str,
+        progress: Option<common::sqldump::RestoreProgressFn>,
+    ) -> AppResult<RestoreReport>;
     /// Backup the whole database into `dest_dir` (SQLite: VACUUM INTO). Returns backup path.
     async fn backup_database(&self, dest_dir: &std::path::Path) -> AppResult<String>;
     /// Server/engine version string for the status bar.

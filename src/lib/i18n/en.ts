@@ -36,6 +36,7 @@ export const en = {
   'sidebar.title': 'Database Objects',
   'sidebar.create_table_hint': 'Create Table - visual designer',
   'sidebar.import_hint': 'Import CSV file into a table',
+  'sidebar.restore_sql_hint': 'Restore SQL dump (.sql / .sql.gz)',
   'sidebar.refresh_hint': 'Refresh Tables',
   'sidebar.filter_placeholder': 'Filter tables...',
   'sidebar.filter_regex': 'Regex filter (e.g. ^user.*)...',
@@ -386,6 +387,20 @@ export const en = {
   'ic.table_note': 'If the table does not exist it is created with TEXT columns. Otherwise rows are appended.',
   'ic.import': 'Import',
   'ic.importing': 'Importing...',
+
+  // ---------- restore sql dump ----------
+  'isql.pick_title': 'Select SQL dump to restore',
+  'isql.title': 'Restore SQL Dump',
+  'isql.subtitle': 'Run a .sql / .sql.gz dump (e.g. an Adminer export) on the current database.',
+  'isql.file': 'Dump File',
+  'isql.note': 'Statements run in order on the current database — existing objects may be altered. MySQL USE directives are ignored.',
+  'isql.restore': 'Restore',
+  'isql.restoring': 'Restoring...',
+  'isql.progress': '{count} statements · {pct}%',
+  'isql.done': '{ok}/{total} statements executed in {secs}s.',
+  'isql.compressed': 'gzip-compressed input detected',
+  'isql.skipped': '{count} USE statement(s) skipped',
+  'isql.failed': '{count} failed statement(s):',
 
   // ---------- create table ----------
   'ct.title': 'Create Table - Visual Designer',

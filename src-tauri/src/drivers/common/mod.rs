@@ -2,6 +2,7 @@
 //! Everything here is pure (no I/O, no pool) so it can be unit-tested
 //! without a live database.
 
+pub mod sqldump;
 pub mod staged;
 
 use crate::errors::{AppError, AppResult};

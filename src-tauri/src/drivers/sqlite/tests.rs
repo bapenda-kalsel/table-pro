@@ -562,3 +562,88 @@ async fn add_foreign_key_rejects_orphan_rows() {
     let full = d.get_full_schema("orphan_tasks").await.unwrap();
     assert!(full.foreign_keys.is_empty());
 }
+
+#[tokio::test]
+async fn restore_sql_executes_dump_and_collects_errors() {
+    let d = seeded().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restore.sql");
+    std::fs::write(
+        &path,
+        "-- Adminer dump\n\
+         CREATE TABLE restored (id INTEGER PRIMARY KEY, name TEXT);\n\
+         INSERT INTO restored (name) VALUES ('a;b'), ('x');\n\
+         THIS IS NOT SQL;\n\
+         INSERT INTO restored (name) VALUES ('after-error');\n",
+    )
+    .unwrap();
+
+    let report = d.restore_sql(path.to_str().unwrap(), None).await.unwrap();
+    assert!(!report.compressed);
+    assert_eq!(report.statements_total, 4);
+    assert_eq!(report.statements_ok, 3);
+    assert_eq!(report.statements_failed, 1);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].index, 3);
+
+    // good statements before and after the failure both landed
+    let data = d
+        .get_table_data("restored", 10, 0, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(data.rows.len(), 3);
+}
+
+#[tokio::test]
+async fn restore_sql_reads_gzip_dump() {
+    let d = seeded().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restore.sql.gz");
+    {
+        use std::io::Write;
+        let mut enc =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"CREATE TABLE gz (v TEXT); INSERT INTO gz VALUES ('ok');")
+            .unwrap();
+        std::fs::write(&path, enc.finish().unwrap()).unwrap();
+    }
+
+    let report = d.restore_sql(path.to_str().unwrap(), None).await.unwrap();
+    assert!(report.compressed);
+    assert_eq!(report.statements_ok, 2);
+    assert_eq!(report.statements_failed, 0);
+    let data = d.get_table_data("gz", 10, 0, None, None, None).await.unwrap();
+    assert_eq!(data.rows.len(), 1);
+}
+
+#[tokio::test]
+async fn restore_sql_skips_use_statements() {
+    // execute_dump is shared across drivers; the `USE` filter is exercised
+    // here with skip_use=true (the MySQL path).
+    let d = seeded().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dump.sql");
+    std::fs::write(&path, "USE other_db; CREATE TABLE kept (v TEXT);").unwrap();
+
+    let mut reader =
+        sqldump::StatementReader::open(&path, sqldump::DumpDialect::Mysql).unwrap();
+    let mut conn = d.pool.acquire().await.unwrap();
+    let mut report = crate::models::RestoreReport::new("dump.sql", false);
+    sqldump::execute_dump(
+        &mut reader,
+        &mut conn,
+        &mut report,
+        &sqldump::ExecOpts {
+            skip_use: true,
+            ..Default::default()
+        },
+    )
+        .await
+        .unwrap();
+
+    assert_eq!(report.statements_total, 2);
+    assert_eq!(report.statements_skipped, 1);
+    assert_eq!(report.statements_ok, 1);
+    let tables = d.list_tables().await.unwrap();
+    assert!(tables.iter().any(|t| t.name == "kept"));
+}

@@ -60,6 +60,7 @@ class WorkspaceStore {
   isMaintenanceModalOpen = $state(false);
   isQuickSwitcherOpen = $state(false);
   isImportCsvModalOpen = $state(false);
+  isImportSqlModalOpen = $state(false);
   isCreateTableModalOpen = $state(false);
   isAiSettingsOpen = $state(false);
 

@@ -38,6 +38,7 @@ export const id: Record<MessageKey, string> = {
   'sidebar.title': 'Objek Database',
   'sidebar.create_table_hint': 'Buat Tabel - desainer visual',
   'sidebar.import_hint': 'Impor file CSV ke tabel',
+  'sidebar.restore_sql_hint': 'Pulihkan dump SQL (.sql / .sql.gz)',
   'sidebar.refresh_hint': 'Muat Ulang Tabel',
   'sidebar.filter_placeholder': 'Saring tabel...',
   'sidebar.filter_regex': 'Filter regex (mis. ^user.*)...',
@@ -388,6 +389,20 @@ export const id: Record<MessageKey, string> = {
   'ic.table_note': 'Jika tabel belum ada, dibuat dengan kolom TEXT. Jika sudah ada, baris ditambahkan.',
   'ic.import': 'Impor',
   'ic.importing': 'Mengimpor...',
+
+  // ---------- restore sql dump ----------
+  'isql.pick_title': 'Pilih dump SQL untuk dipulihkan',
+  'isql.title': 'Pulihkan Dump SQL',
+  'isql.subtitle': 'Jalankan dump .sql / .sql.gz (mis. ekspor Adminer) pada database aktif.',
+  'isql.file': 'File Dump',
+  'isql.note': 'Statement dijalankan berurutan pada database aktif — objek yang ada dapat berubah. Direktif USE MySQL diabaikan.',
+  'isql.restore': 'Pulihkan',
+  'isql.restoring': 'Memulihkan...',
+  'isql.progress': '{count} statement · {pct}%',
+  'isql.done': '{ok}/{total} statement dieksekusi dalam {secs} dtk.',
+  'isql.compressed': 'input terkompresi gzip terdeteksi',
+  'isql.skipped': '{count} statement USE dilewati',
+  'isql.failed': '{count} statement gagal:',
 
   // ---------- create table ----------
   'ct.title': 'Buat Tabel - Desainer Visual',

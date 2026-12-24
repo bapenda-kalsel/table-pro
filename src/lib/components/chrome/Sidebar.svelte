@@ -8,6 +8,7 @@
     Search,
     FileCode,
     FileUp,
+    ArchiveRestore,
     Plus,
     Terminal,
     Copy,
@@ -86,6 +87,13 @@
           title={t('sidebar.import_hint')}
         >
           <FileUp class="w-3 h-3" />
+        </button>
+        <button
+          class="p-1 rounded hover:bg-hover text-muted hover:text-fg transition-colors"
+          onclick={() => (workspace.isImportSqlModalOpen = true)}
+          title={t('sidebar.restore_sql_hint')}
+        >
+          <ArchiveRestore class="w-3 h-3" />
         </button>
         <button
           class="p-1 rounded hover:bg-hover text-muted hover:text-fg transition-colors"

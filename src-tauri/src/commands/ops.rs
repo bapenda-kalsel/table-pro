@@ -2,7 +2,7 @@
 //! Transport only — policy and orchestration live in services.
 
 use crate::errors::AppResult;
-use crate::models::{ExportResult, GlobalSearchResult};
+use crate::models::{ExportResult, GlobalSearchResult, RestoreReport};
 use crate::state::AppState;
 use crate::vault;
 use tauri::State;
@@ -101,6 +101,50 @@ pub async fn import_csv(
             format!("IMPORT CSV '{}' -> {}", file_path, table),
             guard.conn.driver.import_csv(&table, &file_path),
             |count| Some(*count),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn restore_sql(
+    connection_id: String,
+    file_path: String,
+    request_id: Option<String>,
+    confirm_token: Option<String>,
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<RestoreReport> {
+    use tauri::Emitter;
+    let guard = state.connections.acquire(&connection_id).await?;
+    state.approvals.require(
+        &guard.conn,
+        &format!("restore_sql:{}", file_path),
+        confirm_token.as_deref(),
+        "Restore SQL dump into this database? Existing objects may be altered or overwritten."
+            .to_string(),
+    )?;
+    let progress: Option<crate::drivers::common::sqldump::RestoreProgressFn> =
+        request_id.map(|rid| {
+            let app = app_handle.clone();
+            std::sync::Arc::new(move |done: u64, total: u64, stmts: u64| {
+                let _ = app.emit(
+                    "restore-progress",
+                    serde_json::json!({
+                        "request_id": rid,
+                        "bytes_done": done,
+                        "bytes_total": total,
+                        "statements": stmts,
+                    }),
+                );
+            }) as _
+        });
+    state
+        .audit
+        .run(
+            &guard.conn,
+            format!("RESTORE SQL '{}'", file_path),
+            guard.conn.driver.restore_sql(&file_path, progress),
+            |r| Some(r.statements_ok as u64),
         )
         .await
 }

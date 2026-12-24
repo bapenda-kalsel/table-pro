@@ -135,6 +135,28 @@ export interface ExportResult {
   format: string;
 }
 
+export interface RestoreError {
+  /** 1-based position of the statement in the dump. */
+  index: number;
+  /** Head of the failing statement (truncated). */
+  snippet: string;
+  message: string;
+}
+
+export interface RestoreReport {
+  file_path: string;
+  /** Input was gzip-compressed (sniffed by magic bytes). */
+  compressed: boolean;
+  statements_total: number;
+  statements_ok: number;
+  statements_failed: number;
+  /** MySQL `USE` statements skipped — dump restores into the connection's own DB. */
+  statements_skipped: number;
+  /** First N failures (capped) for display. */
+  errors: RestoreError[];
+  elapsed_ms: number;
+}
+
 export interface RowUpdatePayload {
   primary_key_values: Record<string, any>;
   updated_fields: Record<string, any>;
