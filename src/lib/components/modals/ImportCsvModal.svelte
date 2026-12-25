@@ -113,7 +113,7 @@
 {#if workspace.isImportCsvModalOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
     <div
-      class="w-[480px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      class="w-[480px] max-h-full bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
       role="dialog"
       aria-modal="true"
       aria-label={t('ic.title')}
@@ -126,11 +126,11 @@
           </div>
           <div>
             <h3 class="font-bold text-fg text-sm">{t('ic.title')}</h3>
-            <p class="text-muted text-[11px]">{t('ic.subtitle')}</p>
+            <p class="text-muted text-xs">{t('ic.subtitle')}</p>
           </div>
         </div>
         <button
-          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          class="p-1.5 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
           onclick={close}
           disabled={isImporting}
           aria-label={t('common.close')}
@@ -140,9 +140,9 @@
       </div>
 
       <!-- Body -->
-      <div class="p-4 space-y-4">
+      <div class="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
         <div class="space-y-1.5">
-          <label for="ic-file" class="text-[10px] text-muted uppercase font-semibold block">{t('ic.file')}</label>
+          <label for="ic-file" class="text-[11px] text-muted uppercase font-semibold block">{t('ic.file')}</label>
           <div class="flex gap-2">
             <input
               id="ic-file"
@@ -151,7 +151,7 @@
               disabled={isImporting}
               use:focusOnMount
               placeholder="/path/to/data.csv"
-              class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px] disabled:opacity-60"
+              class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-xs disabled:opacity-60"
             />
             <button
               class="flex items-center gap-1 px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg transition-colors disabled:opacity-50"
@@ -164,27 +164,27 @@
         </div>
 
         <div class="space-y-1.5">
-          <label for="ic-table" class="text-[10px] text-muted uppercase font-semibold block">{t('ic.table')}</label>
+          <label for="ic-table" class="text-[11px] text-muted uppercase font-semibold block">{t('ic.table')}</label>
           <input
             id="ic-table"
             type="text"
             bind:value={targetTable}
             disabled={isImporting}
             placeholder={t('ic.table_ph')}
-            class="w-full bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px] disabled:opacity-60"
+            class="w-full bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-xs disabled:opacity-60"
           />
-          <p class="text-[10px] text-faint">
+          <p class="text-[11px] text-faint">
             {t('ic.table_note')}
           </p>
         </div>
 
         {#if resultMsg}
-          <div class="p-2.5 rounded-md border bg-ok-bg border-ok-edge text-ok text-[11px] flex items-center gap-2">
+          <div class="p-2.5 rounded-md border bg-ok-bg border-ok-edge text-ok text-xs flex items-center gap-2">
             <CheckCircle2 class="w-4 h-4 shrink-0" /><span>{resultMsg}</span>
           </div>
         {/if}
         {#if errorMsg}
-          <div class="p-2.5 rounded-md border bg-err-bg border-err-edge text-err text-[11px] font-mono select-text">
+          <div class="p-2.5 rounded-md border bg-err-bg border-err-edge text-err text-xs font-mono select-text">
             {errorMsg}
           </div>
         {/if}

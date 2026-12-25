@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { workspace } from '$lib/stores/workspace.svelte';
   import { confirmDialog } from '$lib/stores/confirm.svelte';
@@ -23,6 +23,7 @@
     Download,
     FolderOpen,
     KeyRound,
+    PanelRight,
     Table,
   } from 'lucide-svelte';
   import { openPath } from '@tauri-apps/plugin-opener';
@@ -36,6 +37,7 @@
     parseEditedCellValue,
   } from '$lib/utils/cellValue';
   import { isEditableTarget, matchesShortcut } from '$lib/utils/keyboard';
+  import { isNumericType } from '$lib/utils/format';
   import { focusOnMount } from '$lib/utils/actions';
   import { t } from '$lib/i18n/i18n.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
@@ -54,6 +56,8 @@
   let filterText = $state('');
   let sortBy = $state<string | null>(null);
   let sortDir = $state<'ASC' | 'DESC'>('ASC');
+
+  let gridArea = $state<HTMLDivElement>();
 
   // Editing state
   let editingCell = $state<{
@@ -101,7 +105,7 @@
     }, 1500);
   }
 
-  // Bulk Edit Modal (HeidiSQL Feature)
+  // Bulk Edit Modal 
   let isBulkEditOpen = $state(false);
   let bulkEditColumn = $state('');
   let bulkEditValue = $state('');
@@ -296,6 +300,21 @@
       newRowObj[col] = '';
     }
     workspace.stageInsert(tableName, newRowObj);
+    // New rows are listed first: bring the latest one into view, ready to type.
+    tick().then(() => {
+      gridArea?.scrollTo({ top: 0, left: 0 });
+      gridArea?.querySelectorAll<HTMLElement>('tr[data-staged-insert]').item(staged.inserts.length - 1)?.querySelector('input')?.focus();
+    });
+  }
+
+  function toggleRowDetail() {
+    const [rowIdx] = selectedRows;
+    detailDrawerRow = detailDrawerRow ? null : (tableData?.rows[rowIdx] ?? null);
+  }
+
+  function clearFilter() {
+    filterText = '';
+    applyFilter();
   }
 
   function commitStagedInsertCell(rowObj: Record<string, any>, col: string): boolean {
@@ -455,13 +474,16 @@
 
     if (e.key === ' ' && selectedRows.size === 1 && !editingCell && !isEditableTarget(e.target)) {
       e.preventDefault();
-      const rowIdx = Array.from(selectedRows)[0];
-      if (tableData && tableData.rows[rowIdx]) {
-        detailDrawerRow = detailDrawerRow ? null : tableData.rows[rowIdx];
-      }
+      toggleRowDetail();
     } else if (matchesShortcut(e, 's', { mod: true })) {
       e.preventDefault();
       requestPreviewStaged();
+    } else if (matchesShortcut(e, 'i', { mod: true })) {
+      e.preventDefault();
+      addNewRow();
+    } else if (matchesShortcut(e, 'Backspace', { mod: true }) && !isEditableTarget(e.target)) {
+      e.preventDefault();
+      markDeleteSelected();
     }
   }
 </script>
@@ -470,16 +492,17 @@
 
 <div class="flex-1 flex flex-col h-full bg-app text-xs select-none overflow-hidden relative">
   <!-- Toolbar: Filter bar & Actions -->
-  <div class="h-10 border-b border-edge bg-panel flex items-center justify-between px-3 gap-2">
+  <div class="h-10 shrink-0 border-b border-edge bg-panel flex items-center justify-between px-3 gap-2">
     <!-- Filter Builder -->
-    <div class="flex items-center gap-2 flex-1 max-w-lg">
-      <Filter class="w-3.5 h-3.5 text-muted" />
+    <div class="flex items-center gap-2 flex-1 min-w-0 max-w-lg">
+      <Filter class="w-3.5 h-3.5 shrink-0 text-muted" />
       <input
         type="text"
+        aria-label={t('grid.filter_placeholder')}
         placeholder={t('grid.filter_placeholder')}
         bind:value={filterText}
         onkeydown={(e) => e.key === 'Enter' && applyFilter()}
-        class="w-full bg-input border border-edge rounded-md px-2.5 py-1 text-fg placeholder-faint focus:outline-none focus:border-accent transition-colors font-mono text-[11px]"
+        class="w-full bg-input border border-edge rounded-md px-2.5 py-1 text-fg placeholder-faint focus:outline-none focus:border-accent transition-colors font-mono text-xs"
       />
       <button
         class="px-2.5 py-1 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 font-medium transition-colors"
@@ -490,7 +513,7 @@
     </div>
 
     <!-- Actions: Add Row, Delete Row, Bulk Edit, Discard, Commit -->
-    <div class="flex items-center gap-1.5">
+    <div class="flex items-center gap-1.5 shrink-0">
       <button
         class="flex items-center gap-1 px-2.5 py-1 rounded-md bg-elevated hover:bg-hover border border-edge text-fg transition-colors"
         onclick={addNewRow}
@@ -535,7 +558,7 @@
               </button>
             {/each}
             {#if filterText}
-              <div class="px-2.5 pb-1 text-[9px] text-faint font-mono">{t('grid.filtered_note', { filter: filterText })}</div>
+              <div class="px-2.5 pb-1 text-[10px] text-faint font-mono">{t('grid.filtered_note', { filter: filterText })}</div>
             {/if}
             <div class="border-t border-edge my-1"></div>
             <button
@@ -547,6 +570,18 @@
           </div>
         {/if}
       </div>
+
+      {#if selectedRows.size === 1}
+        <button
+          class="flex items-center gap-1 px-2.5 py-1 rounded-md bg-elevated hover:bg-hover border border-edge text-fg transition-colors"
+          onclick={toggleRowDetail}
+          title={t('grid.row_detail_hint')}
+          aria-pressed={!!detailDrawerRow}
+        >
+          <PanelRight class="w-3.5 h-3.5 text-muted" />
+          <span class="max-[1100px]:hidden">{t('grid.row_detail')}</span>
+        </button>
+      {/if}
 
       {#if selectedRows.size > 0}
         <!-- Bulk Edit Button -->
@@ -582,7 +617,7 @@
   </div>
 
   <!-- Data Grid Area -->
-  <div class="flex-1 overflow-auto bg-app relative">
+  <div bind:this={gridArea} class="flex-1 min-h-0 overflow-auto bg-app relative">
     {#if loading && tableData}
       <!-- Page-change progress bar: keeps current rows visible while fetching -->
       <div class="absolute top-0 left-0 right-0 h-0.5 z-20 overflow-hidden">
@@ -592,7 +627,7 @@
     {#if loading && !tableData}
       <!-- Loading skeleton: shimmer rows shaped like the grid -->
       {@const skelCols = Math.max(4, schema.length || 6)}
-      <div class="w-full font-mono text-[11px] animate-pulse" role="status" aria-label={t('grid.loading')}>
+      <div class="w-full font-mono text-xs animate-pulse" role="status" aria-label={t('grid.loading')}>
         <div class="flex border-b border-edge bg-panel">
           <div class="w-10 px-2 py-2"></div>
           {#each Array(skelCols) as _}
@@ -621,11 +656,12 @@
         <div class="text-xs font-medium text-fg2">{t('grid.empty')}</div>
       </div>
     {:else}
-      <table class="w-full text-left border-collapse font-mono text-[11px]">
+      <table class="w-full text-left border-collapse font-mono text-xs">
         <!-- Table Header -->
         <thead class="sticky top-0 bg-panel border-b border-edge text-muted z-10">
           <tr>
-            <th class="w-10 px-2 py-1.5 border-r border-edge text-center">
+            <th class="w-10 p-0 border-r border-edge">
+              <label class="flex items-center justify-center h-8 px-2 cursor-pointer">
               <input
                 type="checkbox"
                 aria-label={t('grid.select_all')}
@@ -640,14 +676,22 @@
                 }}
                 class="rounded bg-elevated border-strong accent-accent"
               />
+              </label>
             </th>
-            {#each tableData.columns as col (col)}
+            {#each tableData.columns as col, colIdx (col)}
               {@const isPk = primaryKeys.includes(col)}
               <th
-                class="px-3 py-1.5 border-r border-edge hover:bg-hover cursor-pointer select-none truncate"
-                onclick={() => toggleSort(col)}
+                class="p-0 border-r border-edge"
+                aria-sort={sortBy === col ? (sortDir === 'ASC' ? 'ascending' : 'descending') : 'none'}
               >
-                <div class="flex items-center justify-between gap-1">
+                <button
+                  type="button"
+                  class={`w-full h-8 px-3 flex items-center gap-1 hover:bg-hover ${
+                    isNumericType(tableData.column_types[colIdx]) ? 'justify-end' : 'justify-between'
+                  }`}
+                  title={`${col} ${tableData.column_types[colIdx] ?? ''}`.trim()}
+                  onclick={() => toggleSort(col)}
+                >
                   <div class="flex items-center gap-1.5 truncate">
                     {#if isPk}
                       <span title={t('grid.pk')} class="inline-flex">
@@ -659,9 +703,9 @@
                     </span>
                   </div>
                   {#if sortBy === col}
-                    <span class="text-accent text-[10px]">{sortDir === 'ASC' ? '▲' : '▼'}</span>
+                    <span class="text-accent text-[11px]">{sortDir === 'ASC' ? '▲' : '▼'}</span>
                   {/if}
-                </div>
+                </button>
               </th>
             {/each}
           </tr>
@@ -671,10 +715,10 @@
         <tbody>
           <!-- 1. Staged Inserts -->
           {#each staged.inserts as newRow, i}
-            <tr class="bg-ok-bg text-ok border-b border-ok-edge font-medium">
-              <td class="px-2 py-1 border-r border-edge text-center text-[10px]">
+            <tr data-staged-insert class="bg-ok-bg text-ok border-b border-ok-edge font-medium">
+              <td class="px-2 py-1 border-r border-edge text-center text-[11px]">
                 <button
-                  class="p-0.5 rounded hover:bg-err-bg text-ok hover:text-err transition-colors"
+                  class="p-1.5 rounded hover:bg-err-bg text-ok hover:text-err transition-colors"
                   onclick={() => workspace.removeStagedInsert(tableName, i)}
                   title={t('grid.remove_staged_row')}
                   aria-label={t('grid.remove_staged_row')}
@@ -706,7 +750,7 @@
                         onclick={() => {
                           newRow[col] = isNullVal ? '' : null;
                         }}
-                        class={`px-1 py-0.5 rounded text-[9px] font-mono border shrink-0 transition-colors ${
+                        class={`px-1 py-0.5 rounded text-[10px] font-mono border shrink-0 transition-colors ${
                           isNullVal
                             ? 'bg-accent-soft border-accent-edge text-accent font-bold'
                             : 'bg-elevated border-edge text-faint hover:text-fg'
@@ -752,7 +796,8 @@
               }}
             >
               <!-- Row Selection Checkbox -->
-              <td class="px-2 py-1.5 border-r border-edge text-center" onclick={(e) => e.stopPropagation()}>
+              <td class="p-0 border-r border-edge" onclick={(e) => e.stopPropagation()}>
+                <label class="flex items-center justify-center h-7 px-2 cursor-pointer">
                 <input
                   type="checkbox"
                   aria-label={t('grid.select_row', { row: offset + rowIdx + 1 })}
@@ -766,6 +811,7 @@
                   }}
                   class="rounded bg-elevated border-strong accent-accent"
                 />
+                </label>
               </td>
 
               <!-- Cells -->
@@ -778,9 +824,12 @@
                 {@const colMeta = schemaByName.get(col)}
 
                 <td
-                  class={`px-3 py-1.5 border-r border-edge truncate max-w-[240px] cursor-cell ${
+                  class={`px-3 py-1.5 border-r border-edge truncate max-w-[280px] cursor-cell ${
                     hasModified ? 'bg-warn-bg text-warn font-semibold' : ''
-                  }`}
+                  } ${isNumericType(tableData.column_types[colIdx]) ? 'text-right' : ''}`}
+                  title={isEditing || displayVal === null || displayVal === undefined
+                    ? undefined
+                    : formatCellForDisplay(displayVal)}
                   ondblclick={(e) => {
                     e.stopPropagation();
                     startEdit(rowIdx, col, displayVal, cellVal);
@@ -807,7 +856,7 @@
                         }}
                         onblur={() => saveCellEdit(row)}
                         use:focusOnMount
-                        class="flex-1 min-w-0 bg-panel border border-accent text-fg px-1 py-0.5 rounded focus:outline-none text-[11px]"
+                        class="flex-1 min-w-0 bg-panel border border-accent text-fg px-1 py-0.5 rounded focus:outline-none text-xs"
                       />
                       {#if !colMeta || colMeta.is_nullable}
                         <button
@@ -818,7 +867,7 @@
                             editIsNull = !editIsNull;
                             if (editIsNull) editValue = '';
                           }}
-                          class={`px-1 py-0.5 rounded text-[9px] font-mono border shrink-0 transition-colors ${
+                          class={`px-1 py-0.5 rounded text-[10px] font-mono border shrink-0 transition-colors ${
                             editIsNull
                               ? 'bg-accent-soft border-accent-edge text-accent font-bold'
                               : 'bg-elevated border-edge text-faint hover:text-fg'
@@ -832,7 +881,7 @@
                   {:else if displayVal === null || displayVal === undefined}
                     <span class="text-faint">NULL</span>
                   {:else if typeof displayVal === 'boolean'}
-                    <span class={displayVal ? 'text-ok' : 'text-err'}>
+                    <span class={displayVal ? 'text-ok' : 'text-muted'}>
                       {displayVal ? 'true' : 'false'}
                     </span>
                   {:else}
@@ -844,95 +893,34 @@
           {/each}
         </tbody>
       </table>
+      {#if tableData.rows.length === 0 && staged.inserts.length === 0}
+        <div class="sticky left-0 p-10 flex flex-col items-center text-center gap-3 text-muted">
+          <div>{filterText ? t('grid.empty_filtered') : t('grid.empty')}</div>
+          <button
+            class="px-2.5 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 font-medium"
+            onclick={filterText ? clearFilter : addNewRow}
+          >
+            {filterText ? t('grid.clear_filter') : t('grid.add_row')}
+          </button>
+        </div>
+      {/if}
     {/if}
   </div>
 
-  <!-- Status bar: pagination -->
-  {#if tableData}
-    <div class="h-8 shrink-0 border-t border-edge bg-panel flex items-center justify-between px-3 text-[10px] font-mono text-faint">
-      <div class="flex items-center gap-3">
-        <span class="text-muted">{t('common.rows', { count: tableData.total_rows.toLocaleString() })}</span>
-        {#if filterText}
-          <span class="px-1.5 py-0.5 rounded bg-warn-bg border border-warn-edge text-warn truncate max-w-[220px]" title={`WHERE ${filterText}`}>
-            {t('grid.filtered')}: {filterText}
-          </span>
-        {/if}
-        {#if loading}
-          <span class="text-accent flex items-center gap-1.5">
-            <span class="w-1.5 h-1.5 rounded-full bg-accent animate-pulse inline-block"></span>
-            {t('grid.loading')}
-          </span>
-        {/if}
-      </div>
-
-      <div class="flex items-center gap-1">
-        <select
-          class="bg-app border border-edge rounded px-1.5 py-0.5 text-fg2 focus:outline-none focus:border-accent"
-          title={t('grid.rows_per_page')}
-          aria-label={t('grid.rows_per_page')}
-          value={limit}
-          onchange={(e) => setLimit(Number((e.target as HTMLSelectElement).value))}
-        >
-          {#each [50, 100, 250, 500, 1000] as n}
-            <option value={n}>{n}</option>
-          {/each}
-        </select>
-
-        <button
-          class="p-1 rounded hover:bg-hover disabled:opacity-30"
-          disabled={currentPage <= 1 || loading}
-          onclick={() => goToPage(1)}
-          title={t('grid.first_page')}
-          aria-label={t('grid.first_page')}
-        >
-          <ChevronsLeft class="w-3.5 h-3.5" />
-        </button>
-        <button
-          class="p-1 rounded hover:bg-hover disabled:opacity-30"
-          disabled={currentPage <= 1 || loading}
-          onclick={() => goToPage(currentPage - 1)}
-          title={t('grid.prev_page')}
-          aria-label={t('grid.prev_page')}
-        >
-          <ChevronLeft class="w-3.5 h-3.5" />
-        </button>
-        <span class="px-1 text-muted">{t('grid.page_of', { page: currentPage, total: totalPages })}</span>
-        <button
-          class="p-1 rounded hover:bg-hover disabled:opacity-30"
-          disabled={currentPage >= totalPages || loading}
-          onclick={() => goToPage(currentPage + 1)}
-          title={t('grid.next_page')}
-          aria-label={t('grid.next_page')}
-        >
-          <ChevronRight class="w-3.5 h-3.5" />
-        </button>
-        <button
-          class="p-1 rounded hover:bg-hover disabled:opacity-30"
-          disabled={currentPage >= totalPages || loading}
-          onclick={() => goToPage(totalPages)}
-          title={t('grid.last_page')}
-          aria-label={t('grid.last_page')}
-        >
-          <ChevronsRight class="w-3.5 h-3.5" />
-        </button>
-      </div>
-    </div>
-  {/if}
-
-  <!-- TablePlus Signature Floating Commit / Discard Banner -->
+  <!-- Pending changes bar: sits between grid and status bar so it never covers rows or paging -->
   {#if totalStaged > 0}
-    <div class="absolute bottom-3 left-1/2 -translate-x-1/2 bg-panel border border-warn-edge shadow-2xl rounded-xl px-4 py-2 flex items-center gap-4 z-20">
-      <div class="flex items-center gap-2">
-        <span class="w-2 h-2 rounded-full bg-warn animate-pulse"></span>
+    <div class="h-11 shrink-0 bg-panel border-t border-warn-edge px-3 flex items-center justify-between gap-4 whitespace-nowrap">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="w-2 h-2 shrink-0 rounded-full bg-warn animate-pulse"></span>
         <span class="font-semibold text-fg">
           {t('grid.pending_changes', { count: totalStaged })}
         </span>
-        <span class="text-[10px] font-mono text-muted">
+        <span class="text-[11px] font-mono text-muted truncate">
           {t('grid.pending_breakdown', { inserts: staged.inserts.length, updates: staged.updates.length, deletes: staged.deletes.length })}
         </span>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-2 shrink-0">
         <button
           class="px-2.5 py-1 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 transition-colors flex items-center gap-1"
           onclick={requestDiscard}
@@ -963,13 +951,87 @@
     </div>
   {/if}
 
+  <!-- Status bar: pagination -->
+  {#if tableData}
+    <div class="h-9 shrink-0 border-t border-edge bg-panel flex items-center justify-between gap-3 whitespace-nowrap px-3 text-[11px] font-mono text-faint">
+      <div class="flex items-center gap-3 min-w-0">
+        <span class="text-muted">{t('common.rows', { count: tableData.total_rows.toLocaleString() })}</span>
+        {#if filterText}
+          <span class="px-1.5 py-0.5 rounded bg-warn-bg border border-warn-edge text-warn truncate max-w-[220px]" title={`WHERE ${filterText}`}>
+            {t('grid.filtered')}: {filterText}
+          </span>
+        {/if}
+        {#if loading}
+          <span class="text-accent flex items-center gap-1.5">
+            <span class="w-1.5 h-1.5 rounded-full bg-accent animate-pulse inline-block"></span>
+            {t('grid.loading')}
+          </span>
+        {:else if hasPk && tableData.rows.length > 0}
+          <span class="font-sans truncate">{t('grid.edit_tip')}</span>
+        {/if}
+      </div>
+
+      <div class="flex items-center gap-1">
+        <select
+          class="bg-app border border-edge rounded px-1.5 py-0.5 text-fg2 focus:outline-none focus:border-accent"
+          title={t('grid.rows_per_page')}
+          aria-label={t('grid.rows_per_page')}
+          value={limit}
+          onchange={(e) => setLimit(Number((e.target as HTMLSelectElement).value))}
+        >
+          {#each [50, 100, 250, 500, 1000] as n}
+            <option value={n}>{n}</option>
+          {/each}
+        </select>
+
+        <button
+          class="p-1.5 rounded hover:bg-hover disabled:opacity-30"
+          disabled={currentPage <= 1 || loading}
+          onclick={() => goToPage(1)}
+          title={t('grid.first_page')}
+          aria-label={t('grid.first_page')}
+        >
+          <ChevronsLeft class="w-3.5 h-3.5" />
+        </button>
+        <button
+          class="p-1.5 rounded hover:bg-hover disabled:opacity-30"
+          disabled={currentPage <= 1 || loading}
+          onclick={() => goToPage(currentPage - 1)}
+          title={t('grid.prev_page')}
+          aria-label={t('grid.prev_page')}
+        >
+          <ChevronLeft class="w-3.5 h-3.5" />
+        </button>
+        <span class="px-1 text-muted">{t('grid.page_of', { page: currentPage, total: totalPages })}</span>
+        <button
+          class="p-1.5 rounded hover:bg-hover disabled:opacity-30"
+          disabled={currentPage >= totalPages || loading}
+          onclick={() => goToPage(currentPage + 1)}
+          title={t('grid.next_page')}
+          aria-label={t('grid.next_page')}
+        >
+          <ChevronRight class="w-3.5 h-3.5" />
+        </button>
+        <button
+          class="p-1.5 rounded hover:bg-hover disabled:opacity-30"
+          disabled={currentPage >= totalPages || loading}
+          onclick={() => goToPage(totalPages)}
+          title={t('grid.last_page')}
+          aria-label={t('grid.last_page')}
+        >
+          <ChevronsRight class="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+  {/if}
+
   <!-- Row Detail Drawer (Spacebar) -->
   {#if detailDrawerRow && tableData}
-    <div class="absolute right-0 top-0 bottom-0 w-80 bg-panel border-l border-edge shadow-2xl flex flex-col z-30">
+    <div class="absolute right-0 top-10 bottom-0 w-80 max-w-full bg-panel border-l border-edge shadow-2xl flex flex-col z-30">
       <div class="h-10 border-b border-edge px-3 flex items-center justify-between text-fg font-semibold">
         <span>{t('grid.row_detail')}</span>
         <button
-          class="p-1 rounded hover:bg-hover"
+          class="p-1.5 rounded hover:bg-hover"
           onclick={() => (detailDrawerRow = null)}
           aria-label={t('common.close')}
         >
@@ -979,8 +1041,8 @@
       <div class="flex-1 overflow-y-auto p-3 space-y-3">
         {#each tableData.columns as col, i}
           <div class="space-y-1">
-            <div class="text-[10px] text-muted font-medium uppercase tracking-wider block">{col}</div>
-            <div class="p-2 rounded bg-app border border-edge text-fg font-mono text-[11px] break-all select-text">
+            <div class="text-[11px] text-muted font-medium uppercase tracking-wider block">{col}</div>
+            <div class="p-2 rounded bg-app border border-edge text-fg font-mono text-xs break-all select-text">
               {formatCellForDisplay(detailDrawerRow[i])}
             </div>
           </div>
@@ -989,14 +1051,14 @@
       <!-- Row actions (Workbench-style: copy row as INSERT / JSON) -->
       <div class="p-3 border-t border-edge flex gap-2">
         <button
-          class="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg text-[11px] transition-colors"
+          class="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg text-xs transition-colors"
           onclick={() => copyRowAs('insert')}
         >
           <Copy class="w-3 h-3 text-accent" />
           <span>{copiedKind === 'insert' ? t('common.copied') : t('grid.copy_insert')}</span>
         </button>
         <button
-          class="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg text-[11px] transition-colors"
+          class="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg text-xs transition-colors"
           onclick={() => copyRowAs('json')}
         >
           <Copy class="w-3 h-3 text-muted" />
@@ -1016,12 +1078,12 @@
         aria-label={t('grid.bulk_title', { count: selectedRows.size })}
       >
         <h3 class="font-bold text-fg text-sm">{t('grid.bulk_title', { count: selectedRows.size })}</h3>
-        <p class="text-muted text-[11px]">
+        <p class="text-muted text-xs">
           {t('grid.bulk_desc')}
         </p>
 
         <div class="space-y-1.5">
-          <label for="bulk-col" class="text-[10px] text-muted uppercase font-semibold block">{t('grid.bulk_column')}</label>
+          <label for="bulk-col" class="text-[11px] text-muted uppercase font-semibold block">{t('grid.bulk_column')}</label>
           <select
             id="bulk-col"
             bind:value={bulkEditColumn}
@@ -1034,7 +1096,7 @@
         </div>
 
         <div class="space-y-1.5">
-          <label for="bulk-val" class="text-[10px] text-muted uppercase font-semibold block">{t('grid.bulk_value')}</label>
+          <label for="bulk-val" class="text-[11px] text-muted uppercase font-semibold block">{t('grid.bulk_value')}</label>
           <input
             id="bulk-val"
             type="text"
@@ -1042,9 +1104,9 @@
             disabled={bulkEditIsNull}
             use:focusOnMount
             placeholder={bulkEditIsNull ? 'NULL' : t('grid.bulk_value_ph')}
-            class="w-full bg-input border border-edge rounded-md px-2.5 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px] disabled:opacity-50"
+            class="w-full bg-input border border-edge rounded-md px-2.5 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-xs disabled:opacity-50"
           />
-          <label class="flex items-center gap-1.5 text-[11px] text-muted cursor-pointer pt-0.5">
+          <label class="flex items-center gap-1.5 text-xs text-muted cursor-pointer pt-0.5">
             <input type="checkbox" bind:checked={bulkEditIsNull} class="rounded accent-accent" />
             <span>{t('grid.bulk_set_null')}</span>
           </label>

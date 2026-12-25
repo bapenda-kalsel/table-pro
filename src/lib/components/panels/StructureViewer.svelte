@@ -94,7 +94,7 @@
     {#each sections as s}
       {@const Icon = s.icon}
       <button
-        class={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-medium transition-colors ${
+        class={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
           activeSection === s.key
             ? 'bg-elevated text-fg border border-strong'
             : 'text-muted hover:text-fg hover:bg-elevated'
@@ -132,7 +132,7 @@
 
       {#if activeSection === 'columns'}
         <div class="border border-edge rounded-lg overflow-hidden bg-panel">
-          <table class="w-full text-left font-mono text-[11px]">
+          <table class="w-full text-left font-mono text-xs">
             <thead class="bg-elevated text-muted border-b border-edge">
               <tr>
                 <th class="px-3 py-2">{t('structure.col_name')}</th>
@@ -177,7 +177,7 @@
           </div>
         {:else}
           <div class="border border-edge rounded-lg overflow-hidden bg-panel">
-            <table class="w-full text-left font-mono text-[11px]">
+            <table class="w-full text-left font-mono text-xs">
               <thead class="bg-elevated text-muted border-b border-edge">
                 <tr>
                   <th class="px-3 py-2">{t('structure.idx_name')}</th>
@@ -216,7 +216,7 @@
           </div>
         {:else}
           <div class="border border-edge rounded-lg overflow-hidden bg-panel">
-            <table class="w-full text-left font-mono text-[11px]">
+            <table class="w-full text-left font-mono text-xs">
               <thead class="bg-elevated text-muted border-b border-edge">
                 <tr>
                   <th class="px-3 py-2">{t('structure.fk_column')}</th>
@@ -257,7 +257,7 @@
                   <Zap class="w-3.5 h-3.5 text-accent" />
                   <span class="font-semibold text-fg">{trig.name}</span>
                 </div>
-                <pre class="p-3 font-mono text-[11px] text-fg2 overflow-x-auto select-text">{trig.sql}</pre>
+                <pre class="p-3 font-mono text-xs text-fg2 overflow-x-auto select-text">{trig.sql}</pre>
               </div>
             {/each}
           </div>
@@ -268,7 +268,7 @@
           <div class="p-3 border-b border-edge font-semibold text-fg2">
             {t('structure.ddl_title')}
           </div>
-          <pre class="p-4 font-mono text-[11px] text-fg2 bg-app overflow-x-auto select-text">{schema.ddl ?? t('structure.no_ddl')}</pre>
+          <pre class="p-4 font-mono text-xs text-fg2 bg-app overflow-x-auto select-text">{schema.ddl ?? t('structure.no_ddl')}</pre>
         </div>
       {/if}
     {/if}

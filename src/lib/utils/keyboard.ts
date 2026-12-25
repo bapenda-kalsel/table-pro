@@ -60,3 +60,16 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   }
   return false;
 }
+
+/**
+ * Shortcut hints are written with macOS symbols; spell them out on other
+ * platforms, where the same shortcuts are bound to Ctrl.
+ */
+export function shortcutLabel(text: string, mac = isMacPlatform()): string {
+  if (mac) return text;
+  return text
+    .replaceAll('⌘', 'Ctrl+')
+    .replaceAll('⇧', 'Shift+')
+    .replaceAll('⏎', 'Enter')
+    .replaceAll('⌫', 'Backspace');
+}

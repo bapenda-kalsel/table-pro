@@ -1,5 +1,6 @@
 import { en, type MessageKey } from './en';
 import { id } from './id';
+import { shortcutLabel } from '$lib/utils/keyboard';
 
 export type Locale = 'en' | 'id';
 
@@ -45,7 +46,7 @@ export const locales: { code: Locale; label: string; flag: string }[] = [
  * Falls back to English, then to the key itself — never crashes the UI.
  */
 export function t(key: MessageKey, params?: Record<string, string | number>): string {
-  let s = dicts[locale][key] ?? dicts.en[key] ?? key;
+  let s = shortcutLabel(dicts[locale][key] ?? dicts.en[key] ?? key);
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       s = s.replaceAll(`{${k}}`, String(v));

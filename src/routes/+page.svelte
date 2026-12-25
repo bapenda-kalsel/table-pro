@@ -5,7 +5,7 @@
   import { isTauri } from '$lib/api/client';
   import { workspace } from '$lib/stores/workspace.svelte';
   import { confirmDialog } from '$lib/stores/confirm.svelte';
-  import { matchesShortcut } from '$lib/utils/keyboard';
+  import { matchesShortcut, shortcutLabel } from '$lib/utils/keyboard';
   import TitleBar from '$lib/components/chrome/TitleBar.svelte';
   import Sidebar from '$lib/components/chrome/Sidebar.svelte';
   import TabBar from '$lib/components/chrome/TabBar.svelte';
@@ -136,7 +136,7 @@
     <Sidebar />
 
     <!-- Main Content Area -->
-    <main class="flex-1 flex flex-col h-full overflow-hidden bg-app">
+    <main class="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-app">
       <!-- Tab Bar -->
       <TabBar />
 
@@ -150,7 +150,7 @@
               <div class="space-y-1.5">
                 <h2 class="text-sm font-semibold tracking-tight text-fg">{t('welcome.title')}</h2>
                 <p class="text-xs text-muted leading-relaxed max-w-[44ch]">
-                  {t('welcome.sub_pre')} <kbd class="px-1.5 py-0.5 rounded bg-elevated border border-edge text-fg2 font-mono text-[10px]">⌘P</kbd> {t('welcome.sub_post')}
+                  {t('welcome.sub_pre')} <kbd class="px-1.5 py-0.5 rounded bg-elevated border border-edge text-fg2 font-mono text-[11px]">{shortcutLabel('⌘P')}</kbd> {t('welcome.sub_post')}
                 </p>
               </div>
               <div class="flex items-center gap-2.5 pt-1">
@@ -192,7 +192,7 @@
         {/if}
       </div>
 
-      <!-- Real-Time Bottom SQL Log Console (HeidiSQL Feature) -->
+      <!-- Real-Time Bottom SQL Log Console -->
       <SqlLogConsole />
     </main>
   </div>

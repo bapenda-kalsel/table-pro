@@ -29,7 +29,7 @@
         <h3 class="font-bold text-fg text-sm">{req.title}</h3>
       </div>
       {#if req.message}
-        <div class="text-fg2 text-[11px] whitespace-pre-wrap break-all max-h-48 overflow-y-auto select-text font-mono">
+        <div class="text-fg2 text-xs whitespace-pre-wrap break-all max-h-48 overflow-y-auto select-text font-mono">
           {req.message}
         </div>
       {/if}

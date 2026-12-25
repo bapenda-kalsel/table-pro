@@ -30,9 +30,9 @@ The atmosphere is clinical, tactile, and machined — like a precision-milled Sw
 - **Chalk Ink** (`#F4F4F5`) — Primary high-contrast text for headers, table names, and SQL identifiers
 - **Alloy Text** (`#D4D4D8`) — Secondary body copy, data grid cell contents, and menu labels
 - **Muted Steel** (`#A1A1AA`) — Column headers, field labels, and supporting descriptions
-- **Etched Slate** (`#71717A`) — Metadata, row counts, keyboard shortcuts, and `NULL` placeholders
+- **Etched Slate** (`#85858F`) — Metadata, row counts, keyboard shortcuts, and `NULL` placeholders
 - **Calibrated Verdigris** (`#2DD4BF`) — Singular primary accent for CTAs, active tab indicators, focus rings, and selected states (HSL 172°, 66% saturation)
-- **Deep Verdigris** (`#0D9488`) — Solid button fill and pressed accent state
+- **Deep Verdigris** (`#0A7C72`, white text at 4.5:1 or better) — Solid button fill and pressed accent state
 
 ### Light Theme (Daylight Workbench)
 - **Alabaster Canvas** (`#F4F4F5`) — Primary application background surface
@@ -45,8 +45,8 @@ The atmosphere is clinical, tactile, and machined — like a precision-milled Sw
 - **Charcoal Ink** (`#18181B`) — Primary text, Zinc-900 depth (never pure `#000000`)
 - **Graphite Text** (`#27272A`) — Data grid cell text and secondary labels
 - **Slate Muted** (`#52525B`) — Descriptions, inactive tabs, and toolbar icons
-- **Silver Faint** (`#71717A`) — Timestamps, row indices, and `NULL` markers
-- **Calibrated Teal** (`#0D9488`) — Singular primary accent for CTAs, active indicators, and focus rings
+- **Silver Faint** (`#696971`) — Timestamps, row indices, and `NULL` markers
+- **Calibrated Teal** (`#0A7C72`) — Singular primary accent for CTAs, active indicators, and focus rings
 - **Deep Teal** (`#0F766E`) — Primary button hover/active state
 
 ### Semantic Data & Transaction Tokens (Dual-Theme Calibrated)
@@ -63,15 +63,15 @@ Used strictly for real database state (staged INSERT/UPDATE/DELETE diffs, enviro
   - Marketing Hero Display: `clamp(2.5rem, 4.8vw, 4rem)`, `line-height: 1.06`, `letter-spacing: -0.035em`
   - Section Header: `clamp(1.5rem, 2.8vw, 2.25rem)`, `line-height: 1.15`, `letter-spacing: -0.025em`
   - Workbench Panel Title: `0.8125rem` (`13px`), `font-weight: 600`, `letter-spacing: -0.01em`
-  - Data Grid & SQL Cell: `0.6875rem` (`11px`), `font-family: Geist Mono`, `tabular-nums`
-  - Micro Metadata / Eyebrow: `0.625rem` (`10px`), `letter-spacing: 0.08em`, uppercase
+  - Data Grid & SQL Cell: `0.75rem` (`12px`; SQL editor `13px`), `font-family: Geist Mono`, `tabular-nums`
+  - Metadata, Field Label / Eyebrow: `0.6875rem` (`11px`); `0.625rem` (`10px`) only for badges and ER diagram types
 - **Banned Fonts:** `Inter`, `Roboto`, `Open Sans`, `Arial`, and all serif fonts (`Times New Roman`, `Georgia`, `Garamond`, `Fraunces`, `Instrument Serif`). Serif is strictly forbidden in database dashboards and software UIs.
 
 ## 4. Component Stylings
 * **Hero Section (Product Showcase):** Left-aligned asymmetric split (`1.15fr 0.85fr` on desktop) inside a `min-h-[100dvh]` viewport container. Headline embeds inline visual pills (rounded type-height badges housing engine glyphs and live transaction telemetry) directly between words as visual punctuation. Maximum one primary CTA button in the hero; no secondary "Learn more" clutter, no scroll arrows, and no overlapping text layers.
-* **Buttons:** Flat architectural surfaces with a 1px structural border (`border-edge`) or solid Calibrated Verdigris fill (`#0D9488`). Tactile `-1px` vertical translation (`active:translate-y-px`) on press. Focus states use a crisp 2px accent ring (`focus-visible:ring-2`). Never use neon outer glows.
-* **Cards & Panels:** Inside the high-density workbench (`VISUAL_DENSITY: 8`), avoid floating cards with drop shadows; separate functional zones with 1px `border-edge` hairlines and `border-t` dividers. When elevation is required (modals, command palette, floating staged-changes bar, showcase bento tiles), use a `12px` (`0.75rem`) outer radius, `8px` (`0.5rem`) inner element radius, and a hue-tinted ambient shadow (`0 20px 50px rgba(8, 10, 14, 0.45)`).
-* **Inputs & Forms:** Label positioned above the input (`10px` uppercase `Geist`, `font-weight: 600`, `text-muted`), optional helper text below, and inline error reporting below in semantic rose. Standard `0.375rem` (`6px`) vertical gap between label and control. No floating labels or placeholder-as-label patterns.
+* **Buttons:** Flat architectural surfaces with a 1px structural border (`border-edge`) or solid Deep Verdigris fill (`#0A7C72`). Tactile `-1px` vertical translation (`active:translate-y-px`) on press. Focus states use a crisp 2px accent ring (`focus-visible:ring-2`). Never use neon outer glows.
+* **Cards & Panels:** Inside the high-density workbench (`VISUAL_DENSITY: 8`), avoid floating cards with drop shadows; separate functional zones with 1px `border-edge` hairlines and `border-t` dividers. When elevation is required (modals, command palette, showcase bento tiles), use a `12px` (`0.75rem`) outer radius, `8px` (`0.5rem`) inner element radius, and a hue-tinted ambient shadow (`0 20px 50px rgba(8, 10, 14, 0.45)`).
+* **Inputs & Forms:** Label positioned above the input (`11px` uppercase `Geist`, `font-weight: 600`, `text-muted`), optional helper text below, and inline error reporting below in semantic rose. Standard `0.375rem` (`6px`) vertical gap between label and control. No floating labels or placeholder-as-label patterns.
 * **Loading States:** Layout-matched skeletal shimmer bars (`animate-pulse` with staggered widths matching table columns, stat strips, or schema trees). Generic circular spinners (`animate-spin` border rings) are banned in content panels.
 * **Empty States:** Composed architectural empty states featuring a framed geometric icon badge, a concise primary heading, a 1-line actionable instruction (with keyboard shortcut `<kbd>` pills where applicable), and a direct action button when relevant.
 * **Error States:** Inline left-accented callout blocks (`border-l-2`, semantic error surface and text) displaying the exact driver or SQL error message in selectable `Geist Mono` without `window.alert()` popups.
@@ -79,7 +79,7 @@ Used strictly for real database state (staged INSERT/UPDATE/DELETE diffs, enviro
 ## 5. Layout Principles
 - **Grid-First Architecture:** Use CSS Grid with explicit fractional tracks (`grid-template-columns`) for all multi-column layouts. Never use complex `calc()` flexbox percentage math.
 - **Asymmetric Showcase & Bento Rhythm:** On the landing page, ban the generic "3 equal cards horizontally" row. Present the three database engines and platform downloads through asymmetric 12-column bento compositions (`7/5` and `5/7` splits, or `4/4/4` with a full-width architectural header bar and varied internal density) and paired split-screen code inspection blocks.
-- **Workbench Spatial Zones:** Fixed `40px` (`h-10`) top title bar, `240px` (`w-60`) left schema navigator, `36px` (`h-9`) tab strip, fluid central canvas, and collapsible `176px` (`h-44`) bottom SQL console. Every element occupies its own spatial zone with zero overlapping text.
+- **Workbench Spatial Zones:** Fixed `40px` (`h-10`) top title bar, resizable left schema navigator (`240px` default, `200-440px`), `36px` (`h-9`) tab strip, fluid central canvas, resizable SQL editor, and collapsible, resizable bottom SQL console (`176px` default). The pending-changes bar sits in flow above the status bar and never covers rows or paging. Workbench controls have a hit area of at least `24px`, and the layout must hold at the minimum window size (`960x600`). Every element occupies its own spatial zone with zero overlapping text.
 - **Responsive Collapse (< 768px):** All multi-column showcase grids, bento cells, and split sections collapse strictly to a single column (`grid-template-columns: 1fr`) below `768px` with zero horizontal overflow. Inline headline badges wrap cleanly, and all interactive controls maintain a minimum `44px` touch target on mobile viewports.
 - **Viewport Stability:** Full-height sections use `min-h-[100dvh]` (or `h-[100dvh]` for the locked desktop app shell) — never `100vh`.
 

@@ -101,7 +101,7 @@
 {#if workspace.isAiSettingsOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
     <div
-      class="w-[440px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs select-none"
+      class="w-[440px] max-h-full bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs select-none"
       role="dialog"
       aria-modal="true"
       aria-label={t('ai.settings_title')}
@@ -112,7 +112,7 @@
           {t('ai.settings_title')}
         </div>
         <button
-          class="text-muted hover:text-fg disabled:opacity-40"
+          class="p-1.5 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
           onclick={close}
           disabled={saving}
           aria-label={t('common.close')}
@@ -121,10 +121,10 @@
         </button>
       </div>
 
-      <div class="p-4 space-y-4">
+      <div class="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
         <!-- Provider -->
         <div class="space-y-1.5">
-          <label class="text-[10px] text-muted uppercase font-semibold block" for="ai-provider">{t('ai.provider')}</label>
+          <label class="text-[11px] text-muted uppercase font-semibold block" for="ai-provider">{t('ai.provider')}</label>
           <select
             id="ai-provider"
             bind:value={provider}
@@ -140,7 +140,7 @@
 
         <!-- Model -->
         <div class="space-y-1.5">
-          <label class="text-[10px] text-muted uppercase font-semibold block" for="ai-model">{t('ai.model')}</label>
+          <label class="text-[11px] text-muted uppercase font-semibold block" for="ai-model">{t('ai.model')}</label>
           <input
             id="ai-model"
             type="text"
@@ -152,7 +152,7 @@
 
         <!-- Base URL (OpenAI-compatible / self-hosted) -->
         <div class="space-y-1.5">
-          <label class="text-[10px] text-muted uppercase font-semibold block" for="ai-baseurl">{t('ai.base_url')}</label>
+          <label class="text-[11px] text-muted uppercase font-semibold block" for="ai-baseurl">{t('ai.base_url')}</label>
           <input
             id="ai-baseurl"
             type="text"
@@ -160,12 +160,12 @@
             placeholder={providerMeta.urlHint}
             class="w-full bg-input border border-edge rounded-md px-2.5 py-1.5 text-fg placeholder-faint focus:outline-none focus:border-accent font-mono"
           />
-          <div class="text-[10px] text-faint">{t('ai.base_url_hint')}</div>
+          <div class="text-[11px] text-faint">{t('ai.base_url_hint')}</div>
         </div>
 
         <!-- API key -->
         <div class="space-y-1.5">
-          <label class="text-[10px] text-muted uppercase font-semibold flex items-center gap-1" for="ai-key">
+          <label class="text-[11px] text-muted uppercase font-semibold flex items-center gap-1" for="ai-key">
             <KeyRound class="w-3 h-3 text-accent" /> {t('ai.api_key')}
           </label>
           <input
@@ -176,9 +176,9 @@
             class="w-full bg-input border border-edge rounded-md px-2.5 py-1.5 text-fg placeholder-faint focus:outline-none focus:border-accent font-mono"
           />
           <div class="flex items-center justify-between">
-            <span class="text-[10px] text-faint">{t('ai.key_hint')}</span>
+            <span class="text-[11px] text-faint">{t('ai.key_hint')}</span>
             {#if current?.hasKey}
-              <label class="flex items-center gap-1 text-[10px] text-err cursor-pointer">
+              <label class="flex items-center gap-1 text-[11px] text-err cursor-pointer">
                 <input type="checkbox" bind:checked={clearKey} class="rounded accent-accent" />
                 {t('ai.clear_key')}
               </label>
@@ -186,10 +186,10 @@
           </div>
         </div>
 
-        <div class="text-[11px] text-muted">{t('ai.privacy_note')}</div>
+        <div class="text-xs text-muted">{t('ai.privacy_note')}</div>
 
         {#if errorMsg}
-          <div class="text-err text-[11px] bg-err-bg border border-err-edge rounded-md px-2.5 py-1.5">{errorMsg}</div>
+          <div class="text-err text-xs bg-err-bg border border-err-edge rounded-md px-2.5 py-1.5">{errorMsg}</div>
         {/if}
       </div>
 

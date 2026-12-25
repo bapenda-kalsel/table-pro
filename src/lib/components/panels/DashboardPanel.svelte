@@ -63,6 +63,7 @@
   let maxTableRows = $derived(
     Math.max(1, ...workspace.tables.map((t) => t.row_count_estimate ?? 0))
   );
+  let isSqlite = $derived((workspace.activeConnection?.driver ?? 'sqlite') === 'sqlite');
   let wastedPct = $derived(
     stats && stats.page_count > 0
       ? Math.round((stats.freelist_pages / stats.page_count) * 100)
@@ -77,7 +78,7 @@
       <Gauge class="w-4 h-4 text-accent" />
       <span>{t('dash.title')}</span>
       {#if stats}
-        <span class="text-[10px] text-faint font-mono">{stats.version}</span>
+        <span class="text-[11px] text-faint font-mono">{stats.version}</span>
       {/if}
     </div>
     <button
@@ -125,40 +126,43 @@
       <div class="p-4 bg-err-bg border-l-2 border-err text-err font-mono">{loadError}</div>
     {:else if stats}
       <!-- Primary stat cards -->
-      <div class="grid grid-cols-4 gap-3">
+      <div class={`grid gap-3 ${isSqlite ? 'grid-cols-4' : 'grid-cols-3'}`}>
         <div class="rounded-lg border border-edge bg-panel p-3">
-          <div class="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-faint">
+          <div class="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-faint">
             <HardDrive class="w-3 h-3" /> {t('dash.db_size')}
           </div>
           <div class="text-xl font-bold text-fg font-mono mt-1">{fmtBytes(stats.file_size_bytes)}</div>
-          <div class="text-[10px] text-faint font-mono mt-0.5">
+          <div class="text-[11px] text-faint font-mono mt-0.5">
             {t('dash.page_detail', { pages: stats.page_count, size: stats.page_size })}
           </div>
         </div>
         <div class="rounded-lg border border-edge bg-panel p-3">
-          <div class="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-faint">
+          <div class="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-faint">
             <Rows3 class="w-3 h-3" /> {t('dash.total_rows')}
           </div>
           <div class="text-xl font-bold text-fg font-mono mt-1">{stats.total_rows.toLocaleString()}</div>
-          <div class="text-[10px] text-faint font-mono mt-0.5">{t('dash.across_tables', { count: stats.table_count })}</div>
+          <div class="text-[11px] text-faint font-mono mt-0.5">{t('dash.across_tables', { count: stats.table_count })}</div>
         </div>
+        <!-- Only SQLite reports free pages; other engines always return 0. -->
+        {#if isSqlite}
         <div class="rounded-lg border border-edge bg-panel p-3">
-          <div class="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-faint">
+          <div class="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-faint">
             <Layers class="w-3 h-3" /> {t('dash.free_space')}
           </div>
           <div class={`text-xl font-bold font-mono mt-1 ${wastedPct > 15 ? 'text-warn' : 'text-fg'}`}>
             {fmtBytes(stats.freelist_pages * stats.page_size)}
           </div>
-          <div class="text-[10px] text-faint font-mono mt-0.5">
+          <div class="text-[11px] text-faint font-mono mt-0.5">
             {t('dash.fragmented', { pct: wastedPct })} {wastedPct > 15 ? t('dash.consider_vacuum') : ''}
           </div>
         </div>
+        {/if}
         <div class="rounded-lg border border-edge bg-panel p-3">
-          <div class="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-faint">
+          <div class="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-faint">
             <Clock class="w-3 h-3" /> {t('dash.queries')}
           </div>
           <div class="text-xl font-bold text-fg font-mono mt-1">{audit?.total ?? 0}</div>
-          <div class="text-[10px] font-mono mt-0.5 {audit && audit.error_count > 0 ? 'text-err' : 'text-faint'}">
+          <div class="text-[11px] font-mono mt-0.5 {audit && audit.error_count > 0 ? 'text-err' : 'text-faint'}">
             {t('dash.errors_avg', { errors: audit?.error_count ?? 0, avg: audit?.avg_duration_ms.toFixed(1) ?? '0' })}
           </div>
         </div>
@@ -170,7 +174,7 @@
           <div class="p-3 border-b border-edge font-semibold text-fg2 flex items-center gap-2">
             <Database class="w-3.5 h-3.5 text-accent" /> {t('dash.engine')}
           </div>
-          <table class="w-full font-mono text-[11px]">
+          <table class="w-full table-fixed font-mono text-xs">
             <tbody>
               <tr class="border-b border-edge/50">
                 <td class="px-3 py-2 text-faint w-40">{t('dash.row_engine')}</td>
@@ -211,35 +215,35 @@
               <Table class="w-4 h-4 text-accent" />
               <div>
                 <div class="font-mono font-bold text-fg">{stats.table_count}</div>
-                <div class="text-[10px] text-faint">{t('dash.tables')}</div>
+                <div class="text-[11px] text-faint">{t('dash.tables')}</div>
               </div>
             </button>
             <div class="flex items-center gap-2.5 p-2.5 rounded-lg bg-app border border-edge">
               <Eye class="w-4 h-4 text-muted" />
               <div>
                 <div class="font-mono font-bold text-fg">{stats.view_count}</div>
-                <div class="text-[10px] text-faint">{t('dash.views')}</div>
+                <div class="text-[11px] text-faint">{t('dash.views')}</div>
               </div>
             </div>
             <div class="flex items-center gap-2.5 p-2.5 rounded-lg bg-app border border-edge">
               <KeyRound class="w-4 h-4 text-muted" />
               <div>
                 <div class="font-mono font-bold text-fg">{stats.index_count}</div>
-                <div class="text-[10px] text-faint">{t('dash.indexes')}</div>
+                <div class="text-[11px] text-faint">{t('dash.indexes')}</div>
               </div>
             </div>
             <div class="flex items-center gap-2.5 p-2.5 rounded-lg bg-app border border-edge">
               <Zap class="w-4 h-4 text-muted" />
               <div>
                 <div class="font-mono font-bold text-fg">{stats.trigger_count}</div>
-                <div class="text-[10px] text-faint">{t('dash.triggers')}</div>
+                <div class="text-[11px] text-faint">{t('dash.triggers')}</div>
               </div>
             </div>
           </div>
           {#if audit}
             <div class="px-3 pb-3">
               <button
-                class="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-accent-soft hover:opacity-90 text-accent border border-accent-edge text-[11px] font-medium transition-colors"
+                class="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-accent-soft hover:opacity-90 text-accent border border-accent-edge text-xs font-medium transition-colors"
                 onclick={() => workspace.openAuditTab()}
               >
                 <ShieldCheck class="w-3.5 h-3.5" /> {t('dash.open_audit')}
@@ -259,18 +263,18 @@
             {@const n = tbl.row_count_estimate ?? 0}
             {@const pct = Math.round((n / maxTableRows) * 100)}
             <button
-              class="w-full flex items-center gap-3 py-1 px-1.5 rounded hover:bg-hover group transition-colors"
+              class="w-full flex items-center gap-3 py-1.5 px-1.5 rounded hover:bg-hover group transition-colors"
               onclick={() => workspace.openTableTab(tbl.name)}
               title={t('dash.open_table', { name: tbl.name })}
             >
-              <span class="w-36 truncate text-left text-fg2 group-hover:text-fg font-mono text-[11px]">{tbl.name}</span>
+              <span class="w-56 shrink-0 truncate text-left text-fg2 group-hover:text-fg font-mono text-xs">{tbl.name}</span>
               <div class="flex-1 flex items-center">
                 <div
                   class="h-2 rounded-sm bg-accent/75 group-hover:bg-accent transition-all"
                   style={`width: ${Math.max(pct, n > 0 ? 2 : 0)}%`}
                 ></div>
               </div>
-              <span class="w-20 text-right text-muted font-mono text-[11px]">{n.toLocaleString()}</span>
+              <span class="w-20 text-right text-muted font-mono text-xs">{n.toLocaleString()}</span>
             </button>
           {/each}
           {#if workspace.tables.filter((tbl) => tbl.table_type === 'table').length === 0}

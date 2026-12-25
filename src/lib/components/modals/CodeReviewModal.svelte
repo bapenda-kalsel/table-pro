@@ -54,13 +54,13 @@
           </div>
           <div>
             <h3 class="font-bold text-fg text-sm">{t('review.title')}</h3>
-            <p class="text-muted text-[11px]">
+            <p class="text-muted text-xs">
               {t('review.subtitle')}
             </p>
           </div>
         </div>
         <button
-          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          class="p-1.5 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
           onclick={close}
           disabled={workspace.isCommitting}
           aria-label={t('common.close')}
@@ -71,22 +71,22 @@
 
       <!-- Production warning -->
       {#if workspace.activeConnection?.environment === 'production'}
-        <div class="px-4 py-2 bg-err-bg border-b border-err-edge flex items-center gap-2 text-[11px] text-err">
+        <div class="px-4 py-2 bg-err-bg border-b border-err-edge flex items-center gap-2 text-xs text-err">
           <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
           <span class="font-semibold">{t('review.prod_warn', { name: workspace.activeConnection.name })}</span>
         </div>
       {/if}
 
       <!-- Stats Summary Banner -->
-      <div class="px-4 py-2.5 border-b border-edge bg-subtle flex items-center gap-4 text-[11px] font-mono">
+      <div class="px-4 py-2.5 border-b border-edge bg-subtle flex items-center gap-4 text-xs font-mono">
         <span class="text-ok font-semibold">{t('review.inserts', { count: workspace.stagedDiff.insert_count })}</span>
         <span class="text-warn font-semibold">{t('review.updates', { count: workspace.stagedDiff.update_count })}</span>
         <span class="text-err font-semibold">{t('review.deletes', { count: workspace.stagedDiff.delete_count })}</span>
-        <span class="text-faint ml-auto font-sans text-[10px]">{t('review.atomic')}</span>
+        <span class="text-faint ml-auto font-sans text-[11px]">{t('review.atomic')}</span>
       </div>
 
       <!-- SQL Statements List -->
-      <div class="flex-1 overflow-y-auto p-4 space-y-2 font-mono text-[11px] bg-app">
+      <div class="flex-1 overflow-y-auto p-4 space-y-2 font-mono text-xs bg-app">
         {#if workspace.stagedDiff.generated_sql.length === 0}
           <div class="text-faint p-4 text-center">{t('review.empty')}</div>
         {:else}
@@ -106,7 +106,7 @@
                   : 'bg-panel border-edge text-fg'
               }`}
             >
-              <div class="flex items-center gap-2 mb-1 opacity-70 text-[10px]">
+              <div class="flex items-center gap-2 mb-1 opacity-70 text-[11px]">
                 <span>#{i + 1}</span>
                 <span>{isInsert ? 'INSERT' : isUpdate ? 'UPDATE' : 'DELETE'}</span>
               </div>

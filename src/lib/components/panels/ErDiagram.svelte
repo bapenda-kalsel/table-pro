@@ -7,14 +7,17 @@
   import { isApprovalCancelled, withProdGuard } from '$lib/api/approval';
   import { apiErrorMessage } from '$lib/api/errors';
   import type { FullTableSchema } from '$lib/types';
-  import { Network, RefreshCw, ZoomIn, ZoomOut, Maximize, KeyRound, Link, Table, Eye, Link2, X, AlertTriangle, Check } from 'lucide-svelte';
+  import { Network, RefreshCw, ZoomIn, ZoomOut, Maximize, LayoutGrid, KeyRound, Link, Table, Eye, Link2, X, AlertTriangle, Check } from 'lucide-svelte';
+  import { masonryLayout } from '$lib/utils/erdLayout';
   import { t } from '$lib/i18n/i18n.svelte';
   import { buildAddFkSql, FK_ACTIONS } from '$lib/utils/sql';
 
-  const NODE_W = 230;
+  const NODE_W = 260;
   const HEADER_H = 30;
   const ROW_H = 19;
   const PAD = 8;
+  const MIN_ZOOM = 0.2;
+  const MAX_ZOOM = 2;
 
   let schemas = $state<Record<string, FullTableSchema>>({});
   let loading = $state(true);
@@ -166,16 +169,12 @@
     return out;
   });
 
-  function applyDefaultLayout(names: string[], resetAll = false) {
-    const cols = Math.max(1, Math.ceil(Math.sqrt(names.length)));
-    if (resetAll) workspace.erdPositions = {};
-    names.forEach((name, i) => {
-      if (resetAll || !workspace.erdPositions[name]) {
-        const row = Math.floor(i / cols);
-        const col = i % cols;
-        workspace.erdPositions[name] = { x: 60 + col * (NODE_W + 60), y: 50 + row * 230 };
-      }
-    });
+  function applyDefaultLayout(resetAll = false) {
+    const auto = masonryLayout(
+      Object.entries(schemas).map(([name, s]) => ({ name, height: nodeHeight(s) })),
+      { width: NODE_W, gapX: 60, gapY: 40, originX: 40, originY: 40 },
+    );
+    workspace.erdPositions = resetAll ? auto : { ...auto, ...workspace.erdPositions };
   }
 
   async function load() {
@@ -196,7 +195,7 @@
     }
     if (seq !== loadSeq || epoch !== workspace.sessionEpoch) return;
     schemas = map;
-    applyDefaultLayout(Object.keys(map), false);
+    applyDefaultLayout();
     loading = false;
   }
 
@@ -253,7 +252,7 @@
   }
 
   function autoLayout() {
-    applyDefaultLayout(Object.keys(schemas), true);
+    applyDefaultLayout(true);
   }
 
   function handleKeyDown(e: KeyboardEvent) {
@@ -269,14 +268,24 @@
     }
   }
 
+  let viewport = $state<HTMLDivElement>();
+
+  function fitToWindow() {
+    if (!viewport) return;
+    const scale = Math.min(viewport.clientWidth / canvasSize.w, viewport.clientHeight / canvasSize.h);
+    zoom = Math.min(1, Math.max(MIN_ZOOM, Math.floor(scale * 100) / 100));
+    viewport.scrollTo({ left: 0, top: 0 });
+  }
+
   // canvas size = furthest node + margin
   let canvasSize = $derived.by(() => {
-    let w = 900;
-    let h = 600;
+    let w = 400;
+    let h = 300;
     for (const [name, pos] of Object.entries(workspace.erdPositions)) {
       const s = schemas[name];
-      w = Math.max(w, pos.x + NODE_W + 120);
-      h = Math.max(h, pos.y + (s ? nodeHeight(s) : 60) + 120);
+      if (!s) continue;
+      w = Math.max(w, pos.x + NODE_W + 40);
+      h = Math.max(h, pos.y + nodeHeight(s) + 40);
     }
     return { w, h };
   });
@@ -298,13 +307,13 @@
     <div class="flex items-center gap-2 font-semibold text-fg">
       <Network class="w-4 h-4 text-accent" />
       <span>{t('erd.title')}</span>
-      <span class="text-[10px] text-faint font-mono">
+      <span class="text-[11px] text-faint font-mono">
         {t('erd.summary', { tables: Object.keys(schemas).length, rels: edges.length })}
       </span>
     </div>
     <div class="flex items-center gap-1">
       <button
-        class={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-semibold transition-colors ${
+        class={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
           linkMode
             ? 'bg-accent-soft border border-accent-edge text-accent'
             : 'hover:bg-hover text-muted border border-transparent'
@@ -316,15 +325,18 @@
         <span>{t('erd.new_relation')}</span>
       </button>
       <div class="w-px h-4 bg-strong mx-1"></div>
-      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={() => (zoom = Math.max(0.4, zoom - 0.15))} title={t('erd.zoom_out')} aria-label={t('erd.zoom_out')}>
+      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={() => (zoom = Math.max(MIN_ZOOM, zoom - 0.15))} title={t('erd.zoom_out')} aria-label={t('erd.zoom_out')}>
         <ZoomOut class="w-3.5 h-3.5" />
       </button>
-      <span class="w-10 text-center text-[10px] font-mono text-muted">{Math.round(zoom * 100)}%</span>
-      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={() => (zoom = Math.min(2, zoom + 0.15))} title={t('erd.zoom_in')} aria-label={t('erd.zoom_in')}>
+      <span class="w-10 text-center text-[11px] font-mono text-muted">{Math.round(zoom * 100)}%</span>
+      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={() => (zoom = Math.min(MAX_ZOOM, zoom + 0.15))} title={t('erd.zoom_in')} aria-label={t('erd.zoom_in')}>
         <ZoomIn class="w-3.5 h-3.5" />
       </button>
-      <button class="p-1.5 rounded hover:bg-hover text-muted ml-1" onclick={autoLayout} title={t('erd.autolayout')} aria-label={t('erd.autolayout')}>
+      <button class="p-1.5 rounded hover:bg-hover text-muted ml-1" onclick={fitToWindow} title={t('erd.fit')} aria-label={t('erd.fit')}>
         <Maximize class="w-3.5 h-3.5" />
+      </button>
+      <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={autoLayout} title={t('erd.autolayout')} aria-label={t('erd.autolayout')}>
+        <LayoutGrid class="w-3.5 h-3.5" />
       </button>
       <button class="p-1.5 rounded hover:bg-hover text-muted" onclick={load} title={t('erd.reload')} aria-label={t('erd.reload')}>
         <RefreshCw class="w-3.5 h-3.5" />
@@ -334,7 +346,7 @@
 
   <!-- Link-mode banner -->
   {#if linkMode}
-    <div class="h-7 border-b border-accent-edge bg-accent-soft flex items-center gap-2 px-3 text-[10px] text-accent">
+    <div class="h-9 shrink-0 border-b border-accent-edge bg-accent-soft flex items-center gap-2 px-3 text-[11px] text-accent">
       <Link2 class="w-3 h-3" />
       <span>{linkSource ? t('erd.link_pick_second') : t('erd.link_pick_first')}</span>
       {#if linkSource}
@@ -348,13 +360,13 @@
 
   <!-- FK created toast -->
   {#if fkToast}
-    <div class="border-b border-ok-edge bg-ok-bg px-3 py-1.5 text-[10px] text-ok flex items-center gap-2">
+    <div class="border-b border-ok-edge bg-ok-bg px-3 py-1.5 text-[11px] text-ok flex items-center gap-2">
       <Check class="w-3 h-3" /> <span class="truncate font-mono">{fkToast}</span>
     </div>
   {/if}
 
   <!-- Canvas -->
-  <div class="flex-1 overflow-auto relative" style="background-image: radial-gradient(circle, var(--border-strong) 1px, transparent 1px); background-size: 24px 24px;">
+  <div bind:this={viewport} class="flex-1 overflow-auto relative" style="background-image: radial-gradient(circle, var(--border-strong) 1px, transparent 1px); background-size: 24px 24px;">
     {#if loading}
       <!-- Layout-matched skeletal canvas nodes -->
       <div class="p-10 grid grid-cols-3 gap-12 max-w-4xl animate-pulse" role="status" aria-label={t('erd.loading')}>
@@ -383,6 +395,8 @@
         <div class="text-xs text-muted">{t('erd.empty')}</div>
       </div>
     {:else}
+      <!-- Sized to the scaled canvas so the scroll area matches the zoom level. -->
+      <div style={`width: ${canvasSize.w * zoom}px; height: ${canvasSize.h * zoom}px;`}>
       <div
         class="relative origin-top-left"
         style={`width: ${canvasSize.w}px; height: ${canvasSize.h}px; transform: scale(${zoom});`}
@@ -425,11 +439,11 @@
               tabindex="0"
             >
               {@render tableIcon(workspace.tables.find((t) => t.name === name)?.table_type)}
-              <span class="font-bold text-fg truncate text-[11px]">{name}</span>
-              <span class="ml-auto text-[9px] text-faint font-mono">{t('erd.cols', { count: s.columns.length })}</span>
+              <span class="font-bold text-fg truncate text-xs" title={name}>{name}</span>
+              <span class="ml-auto shrink-0 whitespace-nowrap text-[10px] text-faint font-mono">{t('erd.cols', { count: s.columns.length })}</span>
             </div>
             <!-- Columns -->
-            <div class="font-mono text-[10px]">
+            <div class="font-mono text-[11px]">
               {#each s.columns as c}
                 <div
                   class={`h-[19px] px-2.5 flex items-center gap-1.5 border-b border-edge/40 text-fg2 truncate ${
@@ -446,18 +460,19 @@
                     <span class="w-3 shrink-0"></span>
                   {/if}
                   <span class={`truncate ${c.is_primary_key ? 'text-warn font-semibold' : ''}`}>{c.name}</span>
-                  <span class="ml-auto text-faint text-[9px] shrink-0">{c.data_type || 'ANY'}</span>
+                  <span class="ml-auto text-faint text-[10px] shrink-0 max-w-[45%] truncate" title={c.data_type}>{c.data_type || 'ANY'}</span>
                 </div>
               {/each}
             </div>
           </div>
         {/each}
       </div>
+      </div>
     {/if}
   </div>
 
   <!-- Legend -->
-  <div class="h-7 border-t border-edge bg-subtle flex items-center gap-4 px-3 text-[10px] text-faint">
+  <div class="h-7 shrink-0 border-t border-edge bg-subtle flex items-center gap-4 whitespace-nowrap overflow-hidden px-3 text-[11px] text-faint">
     <span class="flex items-center gap-1"><KeyRound class="w-3 h-3 text-warn" /> {t('erd.legend_pk')}</span>
     <span class="flex items-center gap-1"><Link class="w-3 h-3 text-accent" /> {t('erd.legend_fk')}</span>
     <span class="flex items-center gap-1"><span class="inline-block w-4 h-px bg-faint"></span> {t('erd.legend_rel')}</span>
@@ -479,7 +494,7 @@
             <span>{t('fk.title')}</span>
           </div>
           <button
-            class="p-1 rounded hover:bg-hover text-faint disabled:opacity-40"
+            class="p-1.5 rounded hover:bg-hover text-faint disabled:opacity-40"
             onclick={closeFkModal}
             disabled={fkBusy}
             aria-label={t('common.close')}
@@ -488,25 +503,25 @@
           </button>
         </div>
 
-        <div class="p-4 space-y-3 text-[11px]">
-          <div class="flex items-center gap-2 font-mono text-[11px] bg-app border border-edge rounded px-3 py-2">
+        <div class="p-4 space-y-3 text-xs">
+          <div class="flex items-center gap-2 font-mono text-xs bg-app border border-edge rounded px-3 py-2">
             <span class="text-accent font-semibold">{linkSource.table}.{linkSource.column}</span>
             <span class="text-faint">→</span>
             <span class="text-warn font-semibold">{fkTarget.table}.{fkTarget.column}</span>
           </div>
 
           <label class="space-y-1 block">
-            <span class="text-[10px] text-muted uppercase font-semibold">{t('fk.name')}</span>
+            <span class="text-[11px] text-muted uppercase font-semibold">{t('fk.name')}</span>
             <input
               type="text"
               bind:value={fkName}
-              class="w-full bg-input border border-strong rounded-md px-2.5 py-1.5 text-fg focus:border-accent outline-none font-mono text-[11px]"
+              class="w-full bg-input border border-strong rounded-md px-2.5 py-1.5 text-fg focus:border-accent outline-none font-mono text-xs"
             />
           </label>
 
           <div class="grid grid-cols-2 gap-2">
             <label class="space-y-1 block">
-              <span class="text-[10px] text-muted uppercase font-semibold">{t('fk.on_delete')}</span>
+              <span class="text-[11px] text-muted uppercase font-semibold">{t('fk.on_delete')}</span>
               <select
                 bind:value={fkOnDelete}
                 class="w-full bg-input border border-strong rounded-md px-2.5 py-1.5 text-fg focus:border-accent outline-none"
@@ -517,7 +532,7 @@
               </select>
             </label>
             <label class="space-y-1 block">
-              <span class="text-[10px] text-muted uppercase font-semibold">{t('fk.on_update')}</span>
+              <span class="text-[11px] text-muted uppercase font-semibold">{t('fk.on_update')}</span>
               <select
                 bind:value={fkOnUpdate}
                 class="w-full bg-input border border-strong rounded-md px-2.5 py-1.5 text-fg focus:border-accent outline-none"
@@ -530,19 +545,19 @@
           </div>
 
           <div class="space-y-1">
-            <div class="text-[10px] text-muted uppercase font-semibold">{t('fk.preview')}</div>
-            <pre class="p-2.5 font-mono text-[10px] text-fg2 bg-app border border-edge rounded overflow-x-auto select-text">{fkPreviewSql}</pre>
+            <div class="text-[11px] text-muted uppercase font-semibold">{t('fk.preview')}</div>
+            <pre class="p-2.5 font-mono text-[11px] text-fg2 bg-app border border-edge rounded overflow-x-auto select-text">{fkPreviewSql}</pre>
           </div>
 
           {#if workspace.activeConnection?.driver === 'sqlite'}
-            <div class="flex items-start gap-2 text-[10px] text-warn bg-warn-bg border border-warn-edge rounded px-2.5 py-2">
+            <div class="flex items-start gap-2 text-[11px] text-warn bg-warn-bg border border-warn-edge rounded px-2.5 py-2">
               <AlertTriangle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
               <span>{t('fk.sqlite_note')}</span>
             </div>
           {/if}
 
           {#if fkError}
-            <div class="p-2.5 bg-err-bg border border-err-edge rounded text-err font-mono text-[10px] break-all">
+            <div class="p-2.5 bg-err-bg border border-err-edge rounded text-err font-mono text-[11px] break-all">
               {fkError}
             </div>
           {/if}

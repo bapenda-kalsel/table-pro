@@ -84,11 +84,11 @@
           </div>
           <div>
             <h3 class="font-bold text-fg text-sm">{t('gs.title')}</h3>
-            <p class="text-muted text-[11px]">{t('gs.subtitle')}</p>
+            <p class="text-muted text-xs">{t('gs.subtitle')}</p>
           </div>
         </div>
         <button
-          class="p-1 rounded hover:bg-hover text-muted hover:text-fg"
+          class="p-1.5 rounded hover:bg-hover text-muted hover:text-fg"
           onclick={() => (workspace.isGlobalSearchModalOpen = false)}
           aria-label={t('common.close')}
         >
@@ -100,7 +100,8 @@
       <div class="p-4 border-b border-edge flex items-center gap-2 bg-panel">
         <input
           type="text"
-          placeholder={t('gs.placeholder')}
+          aria-label={t('gs.placeholder')}
+            placeholder={t('gs.placeholder')}
           bind:value={keyword}
           onkeydown={(e) => e.key === 'Enter' && performSearch()}
           use:focusOnMount
@@ -144,10 +145,10 @@
                   <span>{res.table_name}</span>
                   <span class="text-faint">→</span>
                   <span class="text-accent font-mono">{res.column_name}</span>
-                  <span class="text-[10px] text-faint font-mono">({t('gs.matches', { count: res.match_count })})</span>
+                  <span class="text-[11px] text-faint font-mono">({t('gs.matches', { count: res.match_count })})</span>
                 </div>
                 <button
-                  class="flex items-center gap-1 px-2.5 py-1 rounded-md bg-elevated hover:bg-hover border border-edge text-accent text-[10px] font-medium"
+                  class="flex items-center gap-1 px-2.5 py-1 rounded-md bg-elevated hover:bg-hover border border-edge text-accent text-[11px] font-medium"
                   onclick={() => jumpToTable(res.table_name)}
                 >
                   <span>{t('gs.open_table')}</span>
@@ -158,7 +159,7 @@
               <!-- Sample Matches -->
               <div class="space-y-1">
                 {#each res.sample_rows as sample}
-                  <div class="p-1.5 rounded bg-elevated text-fg2 font-mono text-[10px] truncate select-text">
+                  <div class="p-1.5 rounded bg-elevated text-fg2 font-mono text-[11px] truncate select-text">
                     {JSON.stringify(sample)}
                   </div>
                 {/each}

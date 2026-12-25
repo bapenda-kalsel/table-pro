@@ -144,7 +144,7 @@
 {#if workspace.isImportSqlModalOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
     <div
-      class="w-[520px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      class="w-[520px] max-h-full bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
       role="dialog"
       aria-modal="true"
       aria-label={t('isql.title')}
@@ -157,11 +157,11 @@
           </div>
           <div>
             <h3 class="font-bold text-fg text-sm">{t('isql.title')}</h3>
-            <p class="text-muted text-[11px]">{t('isql.subtitle')}</p>
+            <p class="text-muted text-xs">{t('isql.subtitle')}</p>
           </div>
         </div>
         <button
-          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          class="p-1.5 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
           onclick={close}
           disabled={isRestoring}
           aria-label={t('common.close')}
@@ -171,9 +171,9 @@
       </div>
 
       <!-- Body -->
-      <div class="p-4 space-y-4">
+      <div class="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
         <div class="space-y-1.5">
-          <label for="isql-file" class="text-[10px] text-muted uppercase font-semibold block">{t('isql.file')}</label>
+          <label for="isql-file" class="text-[11px] text-muted uppercase font-semibold block">{t('isql.file')}</label>
           <div class="flex gap-2">
             <input
               id="isql-file"
@@ -182,7 +182,7 @@
               disabled={isRestoring}
               use:focusOnMount
               placeholder="/path/to/adminer-dump.sql | .sql.gz"
-              class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px] disabled:opacity-60"
+              class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-xs disabled:opacity-60"
             />
             <button
               class="flex items-center gap-1 px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg transition-colors disabled:opacity-50"
@@ -192,7 +192,7 @@
               <FileText class="w-3.5 h-3.5" /><span>{t('common.browse')}</span>
             </button>
           </div>
-          <p class="text-[10px] text-faint">
+          <p class="text-[11px] text-faint">
             {t('isql.note')}
           </p>
         </div>
@@ -205,7 +205,7 @@
                 style={`width: ${(progress?.pct ?? 0).toFixed(1)}%`}
               ></div>
             </div>
-            <div class="text-[10px] text-faint font-mono">
+            <div class="text-[11px] text-faint font-mono">
               {t('isql.progress', {
                 count: progress?.statements ?? 0,
                 pct: (progress?.pct ?? 0).toFixed(0),
@@ -216,7 +216,7 @@
 
         {#if report}
           <div
-            class={`p-2.5 rounded-md border text-[11px] flex items-start gap-2 ${
+            class={`p-2.5 rounded-md border text-xs flex items-start gap-2 ${
               report.statements_failed > 0
                 ? 'bg-warn-bg border-warn-edge text-warn'
                 : 'bg-ok-bg border-ok-edge text-ok'
@@ -246,14 +246,14 @@
 
           {#if report.errors.length > 0}
             <div class="space-y-1">
-              <div class="text-[10px] text-muted uppercase font-semibold">
+              <div class="text-[11px] text-muted uppercase font-semibold">
                 {t('isql.failed', { count: report.statements_failed })}
               </div>
               <div class="max-h-40 overflow-y-auto rounded-md border border-edge bg-elevated divide-y divide-edge">
                 {#each report.errors as e}
                   <div class="px-2.5 py-1.5 select-text">
-                    <div class="text-err text-[11px] font-mono">#{e.index} - {e.message}</div>
-                    <div class="text-faint font-mono text-[10px] truncate" title={e.snippet}>{e.snippet}</div>
+                    <div class="text-err text-xs font-mono">#{e.index} - {e.message}</div>
+                    <div class="text-faint font-mono text-[11px] truncate" title={e.snippet}>{e.snippet}</div>
                   </div>
                 {/each}
               </div>
@@ -261,7 +261,7 @@
           {/if}
         {/if}
         {#if errorMsg}
-          <div class="p-2.5 rounded-md border bg-err-bg border-err-edge text-err text-[11px] font-mono select-text">
+          <div class="p-2.5 rounded-md border bg-err-bg border-err-edge text-err text-xs font-mono select-text">
             {errorMsg}
           </div>
         {/if}

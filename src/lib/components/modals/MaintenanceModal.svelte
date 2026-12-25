@@ -111,7 +111,7 @@
 {#if workspace.isMaintenanceModalOpen}
   <div class="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
     <div
-      class="w-[540px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      class="w-[540px] max-h-full bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
       role="dialog"
       aria-modal="true"
       aria-label={t('mt.title')}
@@ -124,11 +124,11 @@
           </div>
           <div>
             <h3 class="font-bold text-fg text-sm">{t('mt.title')}</h3>
-            <p class="text-muted text-[11px]">{t('mt.subtitle')}</p>
+            <p class="text-muted text-xs">{t('mt.subtitle')}</p>
           </div>
         </div>
         <button
-          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          class="p-1.5 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
           onclick={close}
           disabled={isRunning}
           aria-label={t('common.close')}
@@ -138,7 +138,7 @@
       </div>
 
       <!-- Action Selection -->
-      <div class="p-4 space-y-2.5 max-h-[380px] overflow-y-auto">
+      <div class="flex-1 min-h-0 p-4 space-y-2.5 overflow-y-auto">
         <div class="block font-semibold text-fg2">{t('mt.choose')}</div>
 
         {#each actions as action}
@@ -159,25 +159,25 @@
                 {/if}
                 {action.title}
               </div>
-              <div class="text-[11px] text-muted">{action.desc}</div>
+              <div class="text-xs text-muted">{action.desc}</div>
             </div>
           </label>
         {/each}
 
         {#if outputResult}
-          <div class="p-3 rounded-md bg-app border border-edge font-mono text-[11px] text-ok select-text whitespace-pre-wrap">
+          <div class="p-3 rounded-md bg-app border border-edge font-mono text-xs text-ok select-text whitespace-pre-wrap">
             <div class="font-bold text-fg2 mb-1">{t('mt.result')}</div>
             {outputResult}
           </div>
         {/if}
         {#if errorMsg}
-          <div class="p-3 rounded-md bg-err-bg border border-err-edge font-mono text-[11px] text-err select-text whitespace-pre-wrap">
+          <div class="p-3 rounded-md bg-err-bg border border-err-edge font-mono text-xs text-err select-text whitespace-pre-wrap">
             {errorMsg}
           </div>
         {/if}
         {#if backupPath}
           <button
-            class="flex items-center gap-1.5 text-[11px] text-accent hover:underline"
+            class="flex items-center gap-1.5 text-xs text-accent hover:underline"
             onclick={openBackupsFolder}
           >
             <FolderOpen class="w-3.5 h-3.5" /> {t('mt.open_backups')}

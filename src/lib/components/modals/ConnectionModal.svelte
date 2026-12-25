@@ -262,19 +262,19 @@
 {#if workspace.isConnectionModalOpen}
   <div class="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center z-50 p-4">
     <div
-      class="w-[740px] h-[520px] bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
+      class="w-[780px] h-[600px] max-h-full bg-panel border border-edge rounded-xl shadow-2xl flex flex-col text-xs overflow-hidden select-none"
       role="dialog"
       aria-modal="true"
       aria-label={t('conn.title')}
     >
       <!-- Header -->
-      <div class="h-12 border-b border-edge px-4 flex items-center justify-between bg-subtle">
+      <div class="h-12 shrink-0 border-b border-edge px-4 flex items-center justify-between bg-subtle">
         <div class="flex items-center gap-2 font-bold text-fg text-sm">
           <Database class="w-4 h-4 text-accent" />
           <span>{t('conn.title')}</span>
         </div>
         <button
-          class="p-1 rounded hover:bg-hover text-muted hover:text-fg"
+          class="p-1.5 rounded hover:bg-hover text-muted hover:text-fg"
           onclick={() => (workspace.isConnectionModalOpen = false)}
           aria-label={t('common.close')}
         >
@@ -283,9 +283,9 @@
       </div>
 
       <!-- Main Body: 2 Columns -->
-      <div class="flex-1 flex overflow-hidden">
+      <div class="flex-1 min-h-0 flex overflow-hidden">
         <!-- Left Column: Profiles List -->
-        <div class="w-56 border-r border-edge bg-subtle flex flex-col p-2 space-y-1">
+        <div class="w-60 shrink-0 border-r border-edge bg-subtle flex flex-col p-2 space-y-1">
           <button
             class="flex items-center justify-center gap-1.5 w-full py-1.5 px-3 rounded-md bg-accent-soft hover:opacity-90 text-accent border border-accent-edge font-medium transition-colors mb-2"
             onclick={resetForm}
@@ -303,21 +303,25 @@
                     : 'hover:bg-elevated text-muted hover:text-fg'
                 }`}
                 onclick={() => selectProfile(conn)}
-                onkeydown={(e) => e.key === 'Enter' && selectProfile(conn)}
+                onkeydown={(e) => e.target === e.currentTarget && e.key === 'Enter' && selectProfile(conn)}
                 tabindex="0"
                 role="button"
               >
-                <div class="truncate">
-                  <div class="truncate">{conn.name}</div>
-                  <div class="text-[9px] uppercase tracking-wider text-faint font-mono">
-                    {conn.driver} / {conn.environment}
+                <div class="min-w-0">
+                  <div class="truncate" title={conn.name}>{conn.name}</div>
+                  <div class="text-[10px] uppercase tracking-wider text-faint font-mono truncate">
+                    {#if workspace.activeConnection?.id === conn.id}
+                      <span class="text-ok">{t('conn.connected')}</span>
+                    {:else}
+                      {conn.driver} / {conn.environment}
+                    {/if}
                   </div>
                 </div>
 
                 <div class="flex items-center gap-0.5 shrink-0">
                   {#if workspace.activeConnection?.id === conn.id}
                     <button
-                      class="p-1 rounded hover:bg-hover text-ok hover:text-warn transition-colors"
+                      class="p-1.5 rounded hover:bg-hover text-ok hover:text-warn transition-colors"
                       onclick={(e) => {
                         e.stopPropagation();
                         handleDisconnectActive();
@@ -325,11 +329,11 @@
                       title={t('conn.disconnect_hint')}
                       aria-label={t('conn.disconnect_hint')}
                     >
-                      <Unplug class="w-3 h-3" />
+                      <Unplug class="w-3.5 h-3.5" />
                     </button>
                   {:else}
                     <button
-                      class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-hover text-muted hover:text-ok transition-opacity"
+                      class="p-1.5 rounded hover:bg-hover text-muted hover:text-ok transition-colors"
                       onclick={(e) => {
                         e.stopPropagation();
                         handleConnectExisting(conn.id);
@@ -337,11 +341,11 @@
                       title={t('conn.connect_hint')}
                       aria-label={t('conn.connect_hint')}
                     >
-                      <Plug class="w-3 h-3" />
+                      <Plug class="w-3.5 h-3.5" />
                     </button>
                   {/if}
                   <button
-                    class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-hover text-muted hover:text-err transition-opacity"
+                    class="p-1.5 rounded hover:bg-hover text-muted hover:text-err transition-colors"
                     onclick={(e) => {
                       e.stopPropagation();
                       handleDelete(conn.id);
@@ -349,10 +353,12 @@
                     title={t('conn.delete_hint')}
                     aria-label={t('conn.delete_hint')}
                   >
-                    <Trash2 class="w-3 h-3" />
+                    <Trash2 class="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
+            {:else}
+              <p class="px-2.5 py-2 text-faint">{t('conn.saved_empty')}</p>
             {/each}
           </div>
         </div>
@@ -360,7 +366,7 @@
         <!-- Right Column: Profile Form -->
         <div class="flex-1 overflow-y-auto p-4 space-y-4 bg-panel">
           <div class="space-y-1.5">
-            <label for="conn-name" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.name')}</label>
+            <label for="conn-name" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.name')}</label>
             <input
               type="text"
               id="conn-name" bind:value={formName}
@@ -372,13 +378,14 @@
 
           <div class="grid grid-cols-2 gap-3">
             <div class="space-y-1.5">
-              <label for="conn-driver" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.driver')}</label>
+              <label for="conn-driver" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.driver')}</label>
               <select
                 id="conn-driver" bind:value={formDriver}
                 onchange={() => {
                   if (formDriver === 'mysql') formPort = 3306;
                   else if (formDriver === 'postgres') formPort = 5432;
-                  if (formDriver !== 'sqlite' && !formDatabase) formDatabase = 'postgres';
+                  if (formDriver === 'postgres' && !formDatabase) formDatabase = 'postgres';
+                  else if (formDriver === 'mysql' && formDatabase === 'postgres') formDatabase = '';
                 }}
                 class="w-full bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent"
               >
@@ -389,7 +396,7 @@
             </div>
 
             <div class="space-y-1.5">
-              <label for="conn-env" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.env')}</label>
+              <label for="conn-env" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.env')}</label>
               <select
                 id="conn-env" bind:value={formEnv}
                 class="w-full bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent"
@@ -404,10 +411,10 @@
           {#if formDriver === 'sqlite'}
             <div class="space-y-1.5">
               <div class="flex items-center justify-between">
-                <label for="conn-path" class="text-[10px] text-muted uppercase font-semibold">{t('conn.path')}</label>
+                <label for="conn-path" class="text-[11px] text-muted uppercase font-semibold">{t('conn.path')}</label>
                 <button
                   type="button"
-                  class="text-[10px] text-accent hover:underline"
+                  class="text-[11px] text-accent hover:underline"
                   onclick={() => (formFilePath = ':memory:')}
                 >
                   {t('conn.memory')}
@@ -418,7 +425,7 @@
                   type="text"
                   id="conn-path" bind:value={formFilePath}
                   placeholder={t('conn.path_ph')}
-                  class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px]"
+                  class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-xs"
                 />
                 <button
                   type="button"
@@ -429,7 +436,7 @@
                   <FolderOpen class="w-3.5 h-3.5" /><span>{t('common.browse')}</span>
                 </button>
               </div>
-              <p class="text-[10px] text-faint">
+              <p class="text-[11px] text-faint">
                 {t('conn.auto_create')}
               </p>
             </div>
@@ -437,7 +444,7 @@
             <!-- Host, Port, DB, User -->
             <div class="grid grid-cols-3 gap-2">
               <div class="col-span-2 space-y-1.5">
-                <label for="conn-host" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.host')}</label>
+                <label for="conn-host" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.host')}</label>
                 <input
                   type="text"
                   id="conn-host" bind:value={formHost}
@@ -445,7 +452,7 @@
                 />
               </div>
               <div class="space-y-1.5">
-                <label for="conn-port" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.port')}</label>
+                <label for="conn-port" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.port')}</label>
                 <input
                   type="number"
                   id="conn-port" bind:value={formPort}
@@ -456,7 +463,7 @@
 
             <div class="grid grid-cols-2 gap-2">
               <div class="space-y-1.5">
-                <label for="conn-db" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.db')}</label>
+                <label for="conn-db" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.db')}</label>
                 <input
                   type="text"
                   id="conn-db" bind:value={formDatabase}
@@ -464,7 +471,7 @@
                 />
               </div>
               <div class="space-y-1.5">
-                <label for="conn-user" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.user')}</label>
+                <label for="conn-user" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.user')}</label>
                 <input
                   type="text"
                   id="conn-user" bind:value={formUsername}
@@ -474,7 +481,7 @@
             </div>
 
             <div class="space-y-1.5">
-              <label for="conn-password" class="flex items-center gap-1 text-[10px] text-muted uppercase font-semibold">
+              <label for="conn-password" class="flex items-center gap-1 text-[11px] text-muted uppercase font-semibold">
                 <Lock class="w-3 h-3 text-accent" />
                 <span>{t('conn.password')}</span>
               </label>
@@ -488,7 +495,7 @@
             </div>
 
             <div class="space-y-1.5">
-              <label for="conn-tls" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.tls_mode')}</label>
+              <label for="conn-tls" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.tls_mode')}</label>
               <select
                 id="conn-tls" bind:value={formSslMode}
                 class="w-full bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent"
@@ -503,13 +510,13 @@
 
             {#if formSslMode === 'verify_ca' || formSslMode === 'verify_full'}
               <div class="space-y-1.5">
-                <label for="conn-ca" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.tls_ca')}</label>
+                <label for="conn-ca" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.tls_ca')}</label>
                 <div class="flex gap-2">
                   <input
                     type="text"
                     id="conn-ca" bind:value={formSslCa}
                     placeholder={t('conn.tls_ca_ph')}
-                    class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px]"
+                    class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-xs"
                   />
                   <button
                     type="button"
@@ -520,13 +527,13 @@
                     <FolderOpen class="w-3.5 h-3.5" /><span>{t('common.browse')}</span>
                   </button>
                 </div>
-                <p class="text-[10px] text-faint">{t('conn.tls_ca_hint')}</p>
+                <p class="text-[11px] text-faint">{t('conn.tls_ca_hint')}</p>
               </div>
             {/if}
 
             <!-- SSH Tunnel -->
             <div class="space-y-3 rounded-lg border border-edge bg-subtle p-3">
-              <label class="flex items-center gap-2 text-[10px] text-muted uppercase font-semibold cursor-pointer">
+              <label class="flex items-center gap-2 text-[11px] text-muted uppercase font-semibold cursor-pointer">
                 <input type="checkbox" bind:checked={sshEnabled} class="rounded accent-accent" />
                 <Network class="w-3 h-3 text-accent" />
                 {t('conn.ssh_toggle')}
@@ -535,7 +542,7 @@
               {#if sshEnabled}
                 <div class="grid grid-cols-3 gap-2">
                   <div class="col-span-2 space-y-1.5">
-                    <label for="ssh-host" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.ssh_host')}</label>
+                    <label for="ssh-host" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.ssh_host')}</label>
                     <input
                       id="ssh-host"
                       type="text"
@@ -545,7 +552,7 @@
                     />
                   </div>
                   <div class="space-y-1.5">
-                    <label for="ssh-port" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.ssh_port')}</label>
+                    <label for="ssh-port" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.ssh_port')}</label>
                     <input
                       id="ssh-port"
                       type="number"
@@ -557,7 +564,7 @@
 
                 <div class="grid grid-cols-2 gap-2">
                   <div class="space-y-1.5">
-                    <label for="ssh-user" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.ssh_user')}</label>
+                    <label for="ssh-user" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.ssh_user')}</label>
                     <input
                       id="ssh-user"
                       type="text"
@@ -566,7 +573,7 @@
                     />
                   </div>
                   <div class="space-y-1.5">
-                    <label for="ssh-auth" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.ssh_auth')}</label>
+                    <label for="ssh-auth" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.ssh_auth')}</label>
                     <select
                       id="ssh-auth"
                       bind:value={sshAuthMethod}
@@ -580,7 +587,7 @@
 
                 {#if sshAuthMethod === 'password'}
                   <div class="space-y-1.5">
-                    <label for="ssh-pass" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.ssh_password')}</label>
+                    <label for="ssh-pass" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.ssh_password')}</label>
                     <input
                       id="ssh-pass"
                       type="password"
@@ -591,14 +598,14 @@
                   </div>
                 {:else}
                   <div class="space-y-1.5">
-                    <label for="ssh-key" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.ssh_key')}</label>
+                    <label for="ssh-key" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.ssh_key')}</label>
                     <div class="flex gap-2">
                       <input
                         id="ssh-key"
                         type="text"
                         bind:value={sshKeyPath}
                         placeholder="~/.ssh/id_ed25519"
-                        class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px]"
+                        class="flex-1 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-xs"
                       />
                       <button
                         type="button"
@@ -610,7 +617,7 @@
                     </div>
                   </div>
                   <div class="space-y-1.5">
-                    <label for="ssh-pp" class="text-[10px] text-muted uppercase font-semibold block">{t('conn.ssh_passphrase')}</label>
+                    <label for="ssh-pp" class="text-[11px] text-muted uppercase font-semibold block">{t('conn.ssh_passphrase')}</label>
                     <input
                       id="ssh-pp"
                       type="password"
@@ -621,35 +628,36 @@
                   </div>
                 {/if}
 
-                <p class="text-[10px] text-faint">
+                <p class="text-[11px] text-faint">
                   {t('conn.ssh_note')}
                 </p>
               {/if}
             </div>
           {/if}
-
-          <!-- Test Result Feedback -->
-          {#if testResult}
-            <div
-              class={`p-2.5 rounded-md border text-[11px] flex items-center gap-2 ${
-                testResult.success
-                  ? 'bg-ok-bg border-ok-edge text-ok'
-                  : 'bg-err-bg border-err-edge text-err'
-              }`}
-            >
-              {#if testResult.success}
-                <CheckCircle2 class="w-4 h-4 text-ok shrink-0" />
-              {:else}
-                <AlertCircle class="w-4 h-4 text-err shrink-0" />
-              {/if}
-              <span>{testResult.message}</span>
-            </div>
-          {/if}
         </div>
       </div>
 
+      <!-- Test result: outside the scrolling form so it is always visible -->
+      {#if testResult}
+        <div
+          role="status"
+          class={`shrink-0 max-h-28 overflow-y-auto px-4 py-2.5 border-t text-xs select-text flex items-center gap-2 ${
+            testResult.success
+              ? 'bg-ok-bg border-ok-edge text-ok'
+              : 'bg-err-bg border-err-edge text-err'
+          }`}
+        >
+          {#if testResult.success}
+            <CheckCircle2 class="w-4 h-4 text-ok shrink-0" />
+          {:else}
+            <AlertCircle class="w-4 h-4 text-err shrink-0" />
+          {/if}
+          <span>{testResult.message}</span>
+        </div>
+      {/if}
+
       <!-- Footer Buttons -->
-      <div class="h-12 border-t border-edge px-4 flex items-center justify-between bg-subtle">
+      <div class="h-12 shrink-0 border-t border-edge px-4 flex items-center justify-between bg-subtle">
         <button
           class="px-3 py-1.5 rounded-md bg-elevated hover:bg-hover border border-edge text-fg2 font-medium transition-colors disabled:opacity-50"
           onclick={handleTest}

@@ -453,7 +453,7 @@ class WorkspaceStore {
     this.setActiveTab(newTab.id);
   }
 
-  openQueryTab(query: string = 'SELECT * FROM users LIMIT 50;') {
+  openQueryTab(query: string = '') {
     const count = this.tabs.filter((tb) => tb.type === 'query').length + 1;
     const newTab: WorkspaceTab = {
       id: 'tab-query-' + Math.random().toString(36).substring(2, 9),

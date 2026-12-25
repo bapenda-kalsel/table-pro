@@ -112,11 +112,11 @@
           </div>
           <div>
             <h3 class="font-bold text-fg text-sm">{t('ct.title')}</h3>
-            <p class="text-muted text-[11px]">{t('ct.subtitle')}</p>
+            <p class="text-muted text-xs">{t('ct.subtitle')}</p>
           </div>
         </div>
         <button
-          class="p-1 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
+          class="p-1.5 rounded hover:bg-hover text-muted hover:text-fg disabled:opacity-40"
           onclick={close}
           disabled={isCreating}
           aria-label={t('common.close')}
@@ -128,19 +128,19 @@
       <div class="flex-1 overflow-auto p-4 space-y-3">
         <!-- Table name -->
         <div class="space-y-1.5">
-          <label for="ct-table-name" class="text-[10px] text-muted uppercase font-semibold block">{t('ct.name')}</label>
+          <label for="ct-table-name" class="text-[11px] text-muted uppercase font-semibold block">{t('ct.name')}</label>
           <input
             id="ct-table-name"
             type="text"
             bind:value={tableName}
             use:focusOnMount
-            class="w-72 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-[11px]"
+            class="w-72 bg-input border border-edge rounded-md px-3 py-1.5 text-fg focus:outline-none focus:border-accent font-mono text-xs"
           />
         </div>
 
         <!-- Columns editor grid -->
         <div class="border border-edge rounded-lg overflow-hidden">
-          <table class="w-full text-left font-mono text-[11px]">
+          <table class="w-full text-left font-mono text-xs">
             <thead class="bg-elevated text-muted border-b border-edge">
               <tr>
                 <th class="px-2 py-2 w-44">{t('ct.col_name')}</th>
@@ -160,51 +160,61 @@
                     <input
                       type="text"
                       bind:value={c.name}
+                      aria-label={t('ct.col_name')}
                       placeholder="column_name"
-                      class="w-full bg-transparent text-fg focus:outline-none border-b border-transparent focus:border-accent py-0.5"
+                      class="w-full h-7 bg-input border border-edge rounded px-2 text-fg focus:outline-none focus:border-accent"
                     />
                   </td>
                   <td class="px-2 py-1">
-                    <select bind:value={c.dataType} class="w-full bg-input border border-edge rounded px-1 py-0.5 text-fg focus:outline-none text-[10px]">
+                    <select bind:value={c.dataType} class="w-full bg-input border border-edge rounded px-1 h-7 text-fg focus:outline-none focus:border-accent" aria-label={t('ct.col_type')}>
                       {#each SQLITE_TYPES as colType}
                         <option value={colType}>{colType}</option>
                       {/each}
                     </select>
                   </td>
-                  <td class="px-2 py-1 text-center">
-                    <input type="checkbox" bind:checked={c.isPrimaryKey} aria-label={t('ct.pk_hint')} class="rounded bg-elevated border-strong accent-accent" />
+                  <td class="p-0">
+                    <label class="flex items-center justify-center h-9 cursor-pointer">
+                      <input type="checkbox" bind:checked={c.isPrimaryKey} aria-label={t('ct.pk_hint')} class="rounded bg-elevated border-strong accent-accent" />
+                    </label>
                   </td>
-                  <td class="px-2 py-1 text-center">
-                    <input type="checkbox" bind:checked={c.isNotNull} aria-label={t('ct.nn_hint')} class="rounded bg-elevated border-strong accent-accent" />
+                  <td class="p-0">
+                    <label class="flex items-center justify-center h-9 cursor-pointer">
+                      <input type="checkbox" bind:checked={c.isNotNull} aria-label={t('ct.nn_hint')} class="rounded bg-elevated border-strong accent-accent" />
+                    </label>
                   </td>
-                  <td class="px-2 py-1 text-center">
-                    <input type="checkbox" bind:checked={c.isUnique} aria-label={t('ct.uq_hint')} class="rounded bg-elevated border-strong accent-accent" />
+                  <td class="p-0">
+                    <label class="flex items-center justify-center h-9 cursor-pointer">
+                      <input type="checkbox" bind:checked={c.isUnique} aria-label={t('ct.uq_hint')} class="rounded bg-elevated border-strong accent-accent" />
+                    </label>
                   </td>
-                  <td class="px-2 py-1 text-center">
-                    <input
+                  <td class="p-0">
+                    <label class="flex items-center justify-center h-9 cursor-pointer">
+                      <input
                       type="checkbox"
                       bind:checked={c.autoIncrement}
                       disabled={!c.isPrimaryKey || c.dataType !== 'INTEGER'}
                       aria-label={t('ct.ai_hint')}
                       class="rounded bg-elevated border-strong accent-accent disabled:opacity-30"
                     />
+                    </label>
                   </td>
                   <td class="px-2 py-1">
                     <input
                       type="text"
                       bind:value={c.defaultValue}
+                      aria-label={t('structure.col_default')}
                       placeholder={t('ct.default_ph')}
-                      class="w-full bg-transparent text-fg2 focus:outline-none border-b border-transparent focus:border-accent py-0.5 text-[10px]"
+                      class="w-full h-7 bg-input border border-edge rounded px-2 text-fg2 focus:outline-none focus:border-accent"
                     />
                   </td>
                   <td class="px-2 py-1 text-center">
                     <button
-                      class="p-0.5 rounded hover:bg-err-bg text-faint hover:text-err"
+                      class="p-1.5 rounded hover:bg-err-bg text-faint hover:text-err"
                       onclick={() => removeColumn(i)}
                       title={t('ct.remove')}
                       aria-label={t('ct.remove')}
                     >
-                      <Trash2 class="w-3 h-3" />
+                      <Trash2 class="w-3.5 h-3.5" />
                     </button>
                   </td>
                 </tr>
@@ -221,20 +231,20 @@
 
         <!-- Live DDL preview -->
         <div class="border border-edge rounded-lg overflow-hidden bg-app">
-          <div class="px-3 py-2 border-b border-edge text-[10px] uppercase tracking-wider text-faint font-semibold">
+          <div class="px-3 py-2 border-b border-edge text-[11px] uppercase tracking-wider text-faint font-semibold">
             {t('ct.ddl')}
           </div>
           {#if preview.error}
-            <div class="p-3 text-err font-mono text-[11px] flex items-center gap-2">
+            <div class="p-3 text-err font-mono text-xs flex items-center gap-2">
               <AlertCircle class="w-3.5 h-3.5 shrink-0" />{preview.error}
             </div>
           {:else}
-            <pre class="p-3 font-mono text-[11px] text-fg select-text whitespace-pre-wrap">{preview.sql}</pre>
+            <pre class="p-3 font-mono text-xs text-fg select-text whitespace-pre-wrap">{preview.sql}</pre>
           {/if}
         </div>
 
         {#if execError}
-          <div class="p-3 rounded-md border bg-err-bg border-err-edge text-err text-[11px] font-mono select-text">
+          <div class="p-3 rounded-md border bg-err-bg border-err-edge text-err text-xs font-mono select-text">
             {execError}
           </div>
         {/if}

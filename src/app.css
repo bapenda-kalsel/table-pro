@@ -58,10 +58,10 @@
     --text-fg: #f4f4f5;
     --text-fg2: #d4d4d8;
     --text-muted: #a1a1aa;
-    --text-faint: #71717a;
+    --text-faint: #85858f;
 
     --accent: #2dd4bf;
-    --accent-strong: #0d9488;
+    --accent-strong: #0a7c72;
     --accent-soft: rgba(45, 212, 191, 0.12);
     --accent-edge: rgba(45, 212, 191, 0.32);
     --accent-ink: #042f2e;
@@ -95,9 +95,9 @@
     --text-fg: #18181b;
     --text-fg2: #27272a;
     --text-muted: #52525b;
-    --text-faint: #71717a;
+    --text-faint: #696971;
 
-    --accent: #0d9488;
+    --accent: #0a7c72;
     --accent-strong: #0f766e;
     --accent-soft: rgba(13, 148, 136, 0.1);
     --accent-edge: rgba(13, 148, 136, 0.3);
@@ -144,6 +144,7 @@
 
   /* Tactile button physics & accessible focus rings */
   button {
+    white-space: nowrap;
     transition:
       background-color 0.18s cubic-bezier(0.16, 1, 0.3, 1),
       border-color 0.18s cubic-bezier(0.16, 1, 0.3, 1),

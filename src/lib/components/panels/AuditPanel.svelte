@@ -139,7 +139,7 @@
     <div class="flex items-center gap-2 font-semibold text-fg">
       <ShieldCheck class="w-4 h-4 text-accent" />
       <span>{t('audit.title')}</span>
-      <span class="text-[10px] text-faint font-mono">{t('audit.subtitle')}</span>
+      <span class="text-[11px] text-faint font-mono truncate">{t('audit.subtitle')}</span>
     </div>
     <div class="flex items-center gap-1.5">
       <button
@@ -194,26 +194,26 @@
   {#if stats}
     <div class="grid grid-cols-5 gap-2 p-3 border-b border-edge bg-subtle">
       <div class="rounded-lg border border-edge bg-panel p-2.5">
-        <div class="text-[10px] uppercase tracking-wider text-faint">{t('audit.stat_total')}</div>
-        <div class="text-lg font-bold text-fg font-mono">{stats.total}</div>
+        <div class="text-[11px] uppercase tracking-wider text-faint">{t('audit.stat_total')}</div>
+        <div class="text-lg font-bold text-fg font-mono">{stats.total.toLocaleString()}</div>
       </div>
       <div class="rounded-lg border border-edge bg-panel p-2.5">
-        <div class="text-[10px] uppercase tracking-wider text-faint">{t('audit.stat_errors')}</div>
+        <div class="text-[11px] uppercase tracking-wider text-faint">{t('audit.stat_errors')}</div>
         <div class={`text-lg font-bold font-mono ${stats.error_count > 0 ? 'text-err' : 'text-fg'}`}>
           {stats.error_count}
         </div>
       </div>
       <div class="rounded-lg border border-edge bg-panel p-2.5">
-        <div class="text-[10px] uppercase tracking-wider text-faint">{t('audit.stat_avg')}</div>
+        <div class="text-[11px] uppercase tracking-wider text-faint">{t('audit.stat_avg')}</div>
         <div class="text-lg font-bold text-fg font-mono">{stats.avg_duration_ms.toFixed(1)}ms</div>
       </div>
       <div class="rounded-lg border border-edge bg-panel p-2.5">
-        <div class="text-[10px] uppercase tracking-wider text-faint">{t('audit.stat_slowest')}</div>
+        <div class="text-[11px] uppercase tracking-wider text-faint">{t('audit.stat_slowest')}</div>
         <div class="text-lg font-bold text-warn font-mono">{stats.max_duration_ms.toFixed(1)}ms</div>
       </div>
       <div class="rounded-lg border border-edge bg-panel p-2.5 overflow-hidden">
-        <div class="text-[10px] uppercase tracking-wider text-faint">{t('audit.stat_types')}</div>
-        <div class="flex flex-wrap gap-x-2 gap-y-0.5 mt-1 font-mono text-[10px]">
+        <div class="text-[11px] uppercase tracking-wider text-faint">{t('audit.stat_types')}</div>
+        <div class="flex flex-wrap gap-x-2 gap-y-0.5 mt-1 font-mono text-[11px]">
           {#each Object.entries(stats.by_statement_type).sort((a, b) => b[1] - a[1]).slice(0, 6) as [t, n]}
             <span class={typeColor(t)}>{t}:{n}</span>
           {/each}
@@ -224,38 +224,41 @@
 
   <!-- Filter bar -->
   <div class="h-10 border-b border-edge bg-panel flex items-center gap-2 px-3">
-    <div class="relative flex items-center flex-1 max-w-md">
+    <div class="relative flex items-center flex-1 min-w-24 max-w-md">
       <Search class="w-3 h-3 absolute left-2 text-faint" />
       <input
         type="text"
+        aria-label={t('audit.filter_ph')}
         placeholder={t('audit.filter_ph')}
         bind:value={filterText}
         onkeydown={(e) => e.key === 'Enter' && load()}
-        class="w-full bg-input border border-edge rounded-md pl-7 pr-2 py-1 text-fg placeholder-faint focus:outline-none focus:border-accent text-[11px] font-mono"
+        class="w-full bg-input border border-edge rounded-md pl-7 pr-2 py-1 text-fg placeholder-faint focus:outline-none focus:border-accent text-xs font-mono"
       />
     </div>
     <select
+      aria-label={t('audit.stat_types')}
       bind:value={filterType}
       onchange={load}
-      class="bg-input border border-edge rounded-md px-2 py-1 text-fg2 focus:outline-none focus:border-accent text-[11px]"
+      class="bg-input border border-edge rounded-md px-2 py-1 text-fg2 focus:outline-none focus:border-accent text-xs"
     >
       <option value="">{t('audit.all_types')}</option>
       {#each STATEMENT_TYPES as t}
         <option value={t}>{t}</option>
       {/each}
     </select>
-    <label class="flex items-center gap-1.5 text-muted cursor-pointer">
+    <label class="flex items-center gap-1.5 h-7 shrink-0 whitespace-nowrap text-muted cursor-pointer">
       <input type="checkbox" bind:checked={errorsOnly} onchange={load} class="rounded bg-elevated border-strong accent-accent" />
       <span>{t('audit.errors_only')}</span>
     </label>
-    <label class="flex items-center gap-1.5 text-muted cursor-pointer">
+    <label class="flex items-center gap-1.5 h-7 shrink-0 whitespace-nowrap text-muted cursor-pointer">
       <input type="checkbox" bind:checked={onlyCurrentConn} onchange={load} class="rounded bg-elevated border-strong accent-accent" />
       <span>{t('audit.this_conn')}</span>
     </label>
     <select
+      aria-label={t('audit.last', { count: filterLimit })}
       bind:value={filterLimit}
       onchange={load}
-      class="bg-input border border-edge rounded-md px-2 py-1 text-fg2 focus:outline-none text-[11px]"
+      class="bg-input border border-edge rounded-md px-2 py-1 text-fg2 focus:outline-none text-xs"
     >
       <option value={100}>{t('audit.last', { count: 100 })}</option>
       <option value={500}>{t('audit.last', { count: 500 })}</option>
@@ -265,14 +268,14 @@
   </div>
 
   {#if lastExport}
-    <div class="px-3 py-1.5 bg-ok-bg border-b border-ok-edge text-ok text-[11px] font-mono flex items-center gap-2">
+    <div class="px-3 py-1.5 bg-ok-bg border-b border-ok-edge text-ok text-xs font-mono flex items-center gap-2">
       <Download class="w-3 h-3" /> {t('audit.exported', { path: lastExport })}
       <button class="underline" onclick={() => (lastExport = null)}>{t('common.dismiss')}</button>
     </div>
   {/if}
 
   <!-- Entries -->
-  <div class="flex-1 overflow-y-auto p-2 space-y-1 font-mono text-[11px]">
+  <div class="flex-1 overflow-y-auto p-2 space-y-1 font-mono text-xs">
     {#if loading}
       <!-- Layout-matched skeletal loader -->
       <div class="space-y-1.5 animate-pulse p-1" role="status" aria-label={t('audit.loading')}>
@@ -302,27 +305,27 @@
           }`}
         >
           <div class="flex items-start gap-2.5 overflow-hidden">
-            <span class="text-faint shrink-0 text-[10px] w-[130px]">{e.timestamp}</span>
+            <span class="text-faint shrink-0 text-[11px] w-[158px] whitespace-nowrap">{e.timestamp}</span>
             <span class={`shrink-0 font-bold w-[58px] ${typeColor(e.statement_type)}`}>{e.statement_type ?? '-'}</span>
-            <div class="flex items-center gap-1 text-accent shrink-0 text-[10px] w-[62px]">
+            <div class="flex items-center gap-1 text-accent shrink-0 text-[11px] w-[78px]">
               <Clock class="w-2.5 h-2.5" /><span>{e.duration_ms.toFixed(1)}ms</span>
             </div>
-            <div class="overflow-hidden">
+            <div class="min-w-0 overflow-hidden">
               <div class="truncate select-text text-fg" title={e.query}>{e.query}</div>
-              <div class="flex items-center gap-2 text-[10px] text-faint">
+              <div class="flex items-center gap-2 text-[11px] text-faint whitespace-nowrap">
                 {#if e.connection_name}
                   <span class="flex items-center gap-1"><Database class="w-2.5 h-2.5" />{e.connection_name}</span>
                 {/if}
                 {#if e.environment}
-                  <span class={`px-1 rounded border text-[9px] uppercase ${envBadge(e.environment)}`}>{e.environment}</span>
+                  <span class={`px-1 rounded border text-[10px] uppercase ${envBadge(e.environment)}`}>{e.environment}</span>
                 {/if}
                 {#if e.affected_rows !== undefined && e.affected_rows !== null}
                   <span>{t('common.rows', { count: e.affected_rows })}</span>
                 {/if}
-                {#if e.error_message}
-                  <span class="text-err">{e.error_message}</span>
-                {/if}
               </div>
+              {#if e.error_message}
+                <div class="text-err text-[11px] whitespace-normal break-words select-text">{e.error_message}</div>
+              {/if}
             </div>
           </div>
           {#if e.is_error}
